@@ -3151,6 +3151,10 @@ def run_component_command(command, input_text=None, timeout=COMPONENT_ACTION_TIM
         return _run_component_command(command, input_text, timeout, env, capture_output=command[1] == "-stop")
     if len(command) > 1 and command[1] in {"-uk", "-um"}:
         env = _xkeen_command_environment()
+        if command[1] == "-uk":
+            # Use XKeen's own backup even when automatic backups are disabled.
+            # A separate -kb would reserve the same minute-based directory.
+            env["manual_backup"] = "on"
         env["RES_OPTIONS"] = "timeout:5 attempts:2"
         candidates = [Path(env[key]) / name for key, name in (
             ("CURL_HOME", ".curlrc"), ("XDG_CONFIG_HOME", "curlrc"), ("HOME", ".curlrc")
@@ -3267,8 +3271,7 @@ def run_xkeen_component_action(app_dir, action, target=""):
     if action == "channel" and target == current_channel:
         raise RuntimeError("Выбранный канал XKeen уже активен")
 
-    update_component_action_state(phase="backup", message="Создаём резервную копию XKeen")
-    require_component_command([binary, "-kb"], "Не удалось создать резервную копию XKeen", timeout=180)
+    output = ""
     try:
         if action == "channel":
             channel_label = "Stable" if target == "stable" else "Beta"
@@ -3281,9 +3284,16 @@ def run_xkeen_component_action(app_dir, action, target=""):
             )
         update_component_action_state(phase="install", message="Обновляем XKeen")
         # Older XKeen builds still ask for confirmation even with the auto argument.
-        output = require_component_command([binary, "-uk", "auto"], "Не удалось обновить XKeen", input_text="1\n")
-        if re.search(r"Проверка обновлений XKeen\s+отменена", strip_ansi(output), re.IGNORECASE):
+        code, output = run_component_command([binary, "-uk", "auto"], input_text="1\n", timeout=COMPONENT_ACTION_TIMEOUT)
+        output = strip_ansi(output)
+        if re.search(r"не удалось создать резервную копию XKeen|ошибка при создании резервной копии XKeen", output, re.I):
+            raise RuntimeError("Не удалось создать резервную копию XKeen. Обновление отменено")
+        if re.search(r"Проверка обновлений XKeen\s+отменена", output, re.IGNORECASE):
             raise RuntimeError("Обновление XKeen отменено")
+        if code != 0:
+            detail = [line.strip() for line in output.splitlines()
+                      if line.strip() and "Очистка временных файлов" not in line]
+            raise RuntimeError(detail[-1] if detail else "Не удалось обновить XKeen")
         update_component_action_state(phase="verify", message="Проверяем XKeen")
         version_info = get_xkeen_version_info(app_dir)
         if not version_info.get("version"):
@@ -3293,12 +3303,22 @@ def run_xkeen_component_action(app_dir, action, target=""):
         if was_running and get_xkeen_service_status(app_dir).get("state") != "ok":
             raise RuntimeError("XKeen не запустился после обновления")
     except Exception as error:
-        update_component_action_state(phase="rollback", message="Обновление не удалось, восстанавливаем XKeen")
-        rollback_code, _ = run_component_command([binary, "-kbr"], input_text="1\n", timeout=180)
-        if was_running:
-            run_component_command([binary, "-start"], timeout=180)
-        if rollback_code != 0:
-            raise RuntimeError(f"{error}; автоматическое восстановление XKeen не удалось") from error
+        if isinstance(error, subprocess.TimeoutExpired) and error.output:
+            output = strip_ansi(error.output.decode("utf-8", "replace"))
+        # -kbr restores the latest copy, which may be unrelated to this update.
+        if "Резервная копия XKeen создана:" in output:
+            update_component_action_state(phase="rollback", message="Обновление не удалось, восстанавливаем XKeen")
+            rollback_code, _ = run_component_command([binary, "-kbr"], input_text="1\n", timeout=180)
+            if was_running:
+                run_component_command([binary, "-start"], timeout=180)
+            if rollback_code != 0:
+                raise RuntimeError(f"{error}; автоматическое восстановление XKeen не удалось") from error
+        # -uk takes its copy after -channel has already changed the channel.
+        if (action == "channel" and current_channel
+                and normalize_xkeen_channel(get_xkeen_version_info(app_dir).get("channel")) == target):
+            run_component_command([binary, "-channel"], input_text="1\n", timeout=180)
+            if normalize_xkeen_channel(get_xkeen_version_info(app_dir).get("channel")) != current_channel:
+                raise RuntimeError(f"{error}; не удалось вернуть прежний канал XKeen") from error
         raise
 
 

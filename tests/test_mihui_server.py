@@ -1589,7 +1589,7 @@ class ProviderAdapterTests(unittest.TestCase):
         xkeen_update.assert_called_once_with(Path("."), "update")
         mihomo_update.assert_called_once_with(Path("."), "v1.19.29")
 
-    def test_xkeen_channel_switch_uses_backup_and_fixed_interactive_commands(self):
+    def test_xkeen_channel_switch_uses_single_native_update(self):
         version_info = [
             {"installed": True, "version": "2.0.1", "channel": "Beta"},
             {"installed": True, "version": "2.0", "channel": "Stable"},
@@ -1608,11 +1608,22 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(
             run.call_args_list,
             [
-                mock.call(["/opt/bin/xkeen", "-kb"], input_text=None, timeout=180),
                 mock.call(["/opt/bin/xkeen", "-channel"], input_text="1\n", timeout=180),
                 mock.call(["/opt/bin/xkeen", "-uk", "auto"], input_text="1\n", timeout=600),
             ],
         )
+
+    def test_xkeen_channel_switch_reverts_channel_without_restoring_stale_backup(self):
+        with mock.patch.object(mihui_server, "find_xkeen_binary", return_value="xkeen"), \
+                mock.patch.object(mihui_server, "get_xkeen_service_status", return_value={"state": "ok"}), \
+                mock.patch.object(mihui_server, "get_xkeen_version_info", side_effect=[
+                    {"channel": "Beta"}, {"channel": "Stable"}, {"channel": "Beta"}
+                ]), mock.patch.object(mihui_server, "run_component_command", side_effect=[
+                    (0, "ok"), (1, "Ошибка при создании резервной копии XKeen"), (0, "ok")
+                ]) as run:
+            with self.assertRaisesRegex(RuntimeError, "резервную копию XKeen"):
+                mihui_server.run_xkeen_component_action(Path("."), "channel", "stable")
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["-channel", "-uk", "-channel"])
 
     def test_xkeen_maintenance_uses_only_restart_and_geo_commands(self):
         with mock.patch.object(
@@ -1693,7 +1704,9 @@ class ProviderAdapterTests(unittest.TestCase):
             "get_xkeen_version_info",
             return_value={"installed": True, "version": "2.1", "channel": "Stable"},
         ), mock.patch.object(
-            mihui_server, "run_component_command", return_value=(0, "ok")
+            mihui_server, "run_component_command", side_effect=[
+                (0, "Резервная копия XKeen создана: 2026-12-13_17-20_xkeen_v2.1"), (0, "ok"), (0, "ok")
+            ]
         ) as run:
             with self.assertRaisesRegex(RuntimeError, "не запустился"):
                 mihui_server.run_xkeen_component_action(Path("."), "update")
@@ -1701,7 +1714,6 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertEqual(
             run.call_args_list,
             [
-                mock.call(["/opt/bin/xkeen", "-kb"], input_text=None, timeout=180),
                 mock.call(["/opt/bin/xkeen", "-uk", "auto"], input_text="1\n", timeout=600),
                 mock.call(["/opt/bin/xkeen", "-kbr"], input_text="1\n", timeout=180),
                 mock.call(["/opt/bin/xkeen", "-start"], timeout=180),

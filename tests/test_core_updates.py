@@ -187,22 +187,29 @@ class CoreUpdateTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["env"]["XKEEN_FOREGROUND"], "1")
                 self.assertEqual(run.call_args.kwargs["timeout"], 180)
 
-    def test_xkeen_update_handles_confirmation_and_zero_exit_cancellation(self):
+    def test_xkeen_update_uses_one_backup_and_handles_cancellation_or_backup_failure(self):
         real_run = subprocess.run
         script = (
-            "import sys; from pathlib import Path\n"
+            "import os, sys; from pathlib import Path\n"
             "flag, mode, directory = sys.argv[1:4]\n"
             "folder = Path(directory)\n"
+            "backup = folder / '2026-12-13_17-20_xkeen_v2.2'\n"
+            "if flag == '-kb': backup.mkdir()\n"
             "if flag == '-uk':\n"
             " if mode == 'cancelled' or (mode == 'legacy' and sys.stdin.readline().strip() != '1'):\n"
             "  print('Проверка обновлений XKeen \\x1b[31mотменена\\x1b[0m'); sys.exit(0)\n"
             " if mode == 'auto' and sys.argv[4:] != ['auto']: sys.exit(3)\n"
+            " if os.environ.get('manual_backup') != 'on': sys.exit(4)\n"
+            " if backup.exists() or mode == 'backup-error':\n"
+            "  print('\\x1b[31mОшибка\\x1b[0m: не удалось создать резервную копию XKeen; обновление отменено')\n"
+            "  print('Очистка временных файлов выполнена'); sys.exit(1)\n"
+            " backup.mkdir(); print('Резервная копия XKeen создана:', backup.name)\n"
             " (folder / 'updated').write_text('2.1.1')\n"
             " print('Обновление XKeen выполнено')\n"
             "elif flag == '-kbr' and sys.stdin.readline().strip() == '1':\n"
             " (folder / 'restored').write_text('2.0.1')\n"
         )
-        for mode in ("legacy", "auto", "cancelled"):
+        for mode in ("legacy", "auto", "cancelled", "backup-error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)
 
@@ -222,15 +229,17 @@ class CoreUpdateTests(unittest.TestCase):
 
                 job = mihui_server.snapshot_component_action_state()
                 self.assertFalse(job["running"])
-                if mode == "cancelled":
+                self.assertFalse((folder / "restored").exists())
+                if mode in ("cancelled", "backup-error"):
                     self.assertFalse((folder / "updated").exists())
-                    self.assertTrue((folder / "restored").exists())
                     self.assertFalse(job["ok"])
                     self.assertEqual(job["phase"], "failed")
-                    self.assertEqual(job["message"], "Обновление XKeen отменено")
+                    if mode == "cancelled":
+                        self.assertEqual(job["message"], "Обновление XKeen отменено")
+                    else:
+                        self.assertIn("Не удалось создать резервную копию XKeen", job["message"])
                 else:
                     self.assertTrue((folder / "updated").exists())
-                    self.assertFalse((folder / "restored").exists())
                     self.assertTrue(job["ok"])
 
     def test_xkeen_start_does_not_wait_for_daemon_output_to_close(self):
