@@ -547,6 +547,7 @@ const state = {
     checkedAt: 0,
     updateCount: 0,
     mihuiServiceRepairRequired: false,
+    entware: null,
     mihomoCoreSwitchAvailable: false,
     pendingAction: null,
     actionError: '',
@@ -3202,6 +3203,7 @@ async function loadComponents(options = {}) {
     state.components.mihomoCoreCurrent = core;
     state.components.updateCount = Number(data.updateCount) || 0;
     state.components.mihomoCoreSwitchAvailable = data.capabilities?.mihomoCoreSwitch === true;
+    state.components.entware = data.entware || null;
     state.components.mihuiServiceRepairRequired = data.mihuiService?.repairRequired === true
       || (data.mihuiService?.managed === true && !state.components.mihomoCoreSwitchAvailable);
     state.components.job = normalizeComponentJob(data.job);
@@ -3313,6 +3315,8 @@ function renderComponentManager() {
   const errors = Object.values(state.components.items).filter((item) => item.error).length;
   const xkeen = state.components.items.xkeen || normalizeComponentItem(null);
   const xkeenChannel = normalizeXkeenChannel(xkeen.channel);
+  const entware = state.components.entware;
+  const opkgBlocked = ['segfault', 'error'].includes(entware?.state);
   const maintenanceView = state.components.view === 'maintenance';
 
   els.componentManagerTitle.textContent = maintenanceView ? 'Сервисные действия' : 'Сервисы и версии';
@@ -3395,7 +3399,7 @@ function renderComponentManager() {
     const name = button.dataset.componentUpdate;
     const item = state.components.items[name] || normalizeComponentItem(null);
     const betaUpdate = name === 'xkeen' && xkeenChannel === 'beta';
-    button.disabled = busy || !item.installed || !item.updateAvailable;
+    button.disabled = busy || !item.installed || !item.updateAvailable || (name === 'xkeen' && opkgBlocked);
     button.textContent = item.updateAvailable && betaUpdate
       ? 'Обновить сборку'
       : item.updateAvailable && item.latest
@@ -3415,7 +3419,7 @@ function renderComponentManager() {
     button.setAttribute('aria-pressed', String(selected));
     button.disabled = busy || !xkeen.installed;
   });
-  els.xkeenChannelApplyButton.disabled = busy || !xkeen.installed || !selectedChannel || selectedChannel === xkeenChannel;
+  els.xkeenChannelApplyButton.disabled = busy || opkgBlocked || !xkeen.installed || !selectedChannel || selectedChannel === xkeenChannel;
   els.xkeenChannelApplyButton.textContent = selectedChannel && selectedChannel !== xkeenChannel
     ? `Переключить на ${selectedChannel === 'stable' ? 'Stable' : 'Beta'}`
     : 'Канал выбран';
@@ -3424,15 +3428,26 @@ function renderComponentManager() {
     : xkeenChannel === 'beta'
       ? 'Beta — свежие сборки из разработки'
       : 'Stable — проверенные релизы XKeen';
-  els.reinstallXkeenButton.disabled = busy || !xkeen.installed;
+  els.reinstallXkeenButton.disabled = busy || opkgBlocked || !xkeen.installed;
   els.reinstallXkeenButton.textContent = xkeenChannel === 'beta'
     ? 'Переустановить текущую Beta-сборку'
     : 'Переустановить XKeen';
 
   els.componentMaintenanceButtons.forEach((button) => {
+    if (button.dataset.maintenanceComponent === 'entware') {
+      button.disabled = busy || !entware || (button.dataset.maintenanceAction === 'repair' && entware.repairAvailable !== true);
+      return;
+    }
     const item = state.components.items[button.dataset.maintenanceComponent] || normalizeComponentItem(null);
     button.disabled = busy || !item.installed;
   });
+  const opkgWarning = document.querySelector('#opkgWarning');
+  if (opkgWarning) {
+    opkgWarning.hidden = maintenanceView || !opkgBlocked;
+    document.querySelector('#opkgWarningMessage').textContent = entware ? `${entware.message}. Обновление XKeen недоступно до устранения ошибки.` : '';
+    document.querySelector('#opkgMaintenanceRow').hidden = !entware;
+    document.querySelector('#opkgMaintenanceStatus').textContent = entware?.message || '';
+  }
   els.xkeenUiMaintenanceRow.hidden = !state.components.items['xkeen-ui']?.installed;
   els.repairMihuiButton.hidden = !state.components.mihuiServiceRepairRequired;
   els.repairMihuiButton.disabled = busy;
@@ -3469,7 +3484,7 @@ function renderComponentManager() {
   els.installMihomoVersionButton.disabled = busy || !els.mihomoVersionSelect.value;
   els.checkComponentUpdatesButton.disabled = busy;
   els.updateAllComponentsButton.hidden = updateCount === 0;
-  els.updateAllComponentsButton.disabled = busy;
+  els.updateAllComponentsButton.disabled = busy || (opkgBlocked && xkeen.updateAvailable);
   els.updateAllComponentsButton.textContent = `Обновить всё (${updateCount})`;
   els.checkComponentUpdatesButton.textContent = state.components.loading
       ? 'Проверяем обновления...'
@@ -3505,6 +3520,7 @@ function renderComponentJob() {
 }
 
 function getComponentActionLabel(job) {
+  if (job.component === 'entware') return job.action === 'repair' ? 'Восстановление opkg' : 'Проверка Entware';
   if (job.component === 'all') return 'Обновление компонентов';
   const component = job.component === 'xkeen-ui' ? 'Xkeen-UI' : job.component === 'xkeen' ? 'XKeen' : getMihomoCoreLabel(state.components.items.mihomo.core);
   if (job.action === 'core') return 'Переключение ядра';
@@ -3516,6 +3532,7 @@ function getComponentActionLabel(job) {
 }
 
 function getComponentActionSuccessLabel(job) {
+  if (job.component === 'entware') return job.action === 'repair' ? 'Проверка восстановления opkg завершена' : 'Entware исправен';
   if (job.component === 'all') return 'Компоненты обновлены';
   const component = job.component === 'xkeen-ui' ? 'Xkeen-UI' : job.component === 'xkeen' ? 'XKeen' : getMihomoCoreLabel(state.components.items.mihomo.core);
   if (job.action === 'core') return 'Ядро переключено';
@@ -3634,6 +3651,16 @@ function prepareSmartCoreReturn(mode) {
 }
 
 async function startMaintenanceAction(component, action) {
+  if (component === 'entware') {
+    if (!state.components.entware || !['check', 'repair'].includes(action)) return;
+    if (action === 'repair') {
+      if (state.components.entware.repairAvailable !== true || !window.confirm('Восстановить opkg? MihUI проверит совместимость файла из официального репозитория Entware и сохранит резервную копию. Прокси-сервисы не будут остановлены.')) return;
+      await startComponentAction({ component, action, confirm: true });
+    } else {
+      await startComponentAction({ component, action });
+    }
+    return;
+  }
   if (!['xkeen', 'mihomo', 'xkeen-ui'].includes(component) || !['restart', 'geo-update'].includes(action)) return;
   if (component === 'xkeen-ui' && (action !== 'restart' || !state.components.items['xkeen-ui']?.installed)) return;
   if (action === 'restart') {

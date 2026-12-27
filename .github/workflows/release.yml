@@ -20,6 +20,7 @@ jobs:
           sh -n router/cgi-bin/mihui-update
           python3 -m unittest discover -s tests -p 'test_mihui_updater_service.py'
           python3 -m unittest discover -s tests -p 'test_egress_and_update_state.py'
+          python3 -m unittest discover -s tests -p 'test_opkg_repair.py'
           node --test
 
   release:

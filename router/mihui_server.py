@@ -13,6 +13,7 @@ import io
 import ipaddress
 import json
 import os
+import platform
 import re
 import select
 import shutil
@@ -74,6 +75,19 @@ COMPONENT_RELEASE_CACHE_TTL = 6 * 60 * 60
 GITHUB_CHECK_MIN_INTERVAL = 60
 COMPONENT_DNS_FALLBACK_ARGS = ("-4", "--doh-url", "https://1.1.1.1/dns-query")
 COMPONENT_ACTION_TIMEOUT = 10 * 60
+OPKG_BINARY = Path("/opt/bin/opkg")
+OPKG_CONFIG = Path("/opt/etc/opkg.conf")
+OPKG_STATUS = Path("/opt/lib/opkg/status")
+OPKG_MAX_BYTES = 4 * 1024 * 1024
+OPKG_FEEDS = {
+    "aarch64-k3.10": ("aarch64", 2, 1, 183),
+    "armv7sf-k3.2": ("armv7", 1, 1, 40),
+    "armv7sf-k2.6": ("armv7", 1, 1, 40),
+    "armv5sf-k3.2": ("armv5", 1, 1, 40),
+    "mipselsf-k3.4": ("mips", 1, 1, 8),
+    "mipssf-k3.4": ("mips", 1, 2, 8),
+    "x64-k3.2": ("x86_64", 2, 1, 62),
+}
 MIHUI_UPDATE_TIMEOUT = 5 * 60
 PROVIDER_ADAPTER_PATH = "/mihomo/provider.yaml"
 PROVIDER_ADAPTER_HWID_PATH = "/mihomo/hwid/provider.yaml"
@@ -2613,6 +2627,8 @@ def _run_xkeen_command_job(app_dir, job_id):
         if not binary:
             raise RuntimeError("XKeen не найден")
         flag = xkeen_command_jobs[job_id]["flag"]
+        if flag in {"-uk", "-k"}:
+            require_opkg_health()
         if flag in {"-stop", "-restart", "-um", "-uk", "-kbr", "-xray", "-mihomo"}:
             lifecycle.enter_context(suspend_dns_capture(app_dir, resume=flag != "-stop"))
         master_fd, slave_fd = pty.openpty()
@@ -2707,6 +2723,10 @@ def _run_xkeen_command_job(app_dir, job_id):
 def start_xkeen_command_job(app_dir, flag):
     with xkeen_command_jobs_lock:
         _cleanup_xkeen_command_jobs_locked()
+        with component_state_lock:
+            if (component_action_state["running"] and component_action_state["component"] == "entware"
+                    and component_action_state["action"] == "repair"):
+                return None
         if any(job.get("status") in {"queued", "running"} for job in xkeen_command_jobs.values()):
             return None
         job_id = uuid.uuid4().hex[:12]
@@ -3254,6 +3274,7 @@ def get_components_status(app_dir, force=False):
         "components": components,
         "capabilities": {"mihomoCoreSwitch": True},
         "mihuiService": get_mihui_service_repair_status(app_dir),
+        "entware": get_opkg_health(),
         "updateCount": sum(1 for item in components.values() if item["updateAvailable"]),
         "job": snapshot_component_action_state(),
     }
@@ -3263,6 +3284,12 @@ def validate_component_action(app_dir, payload):
     component = str((payload or {}).get("component") or "").strip().lower()
     action = str((payload or {}).get("action") or "").strip().lower()
     target = str((payload or {}).get("target") or "").strip()
+    if component == "entware":
+        if action not in {"check", "repair"} or target:
+            raise ValueError("Неподдерживаемая операция Entware")
+        if action == "repair" and (payload or {}).get("confirm") is not True:
+            raise ValueError("Не подтверждено восстановление opkg")
+        return {"component": component, "action": action, "target": ""}
     if component == "xkeen-ui":
         if action != "restart" or target:
             raise ValueError("Неподдерживаемая операция Xkeen-UI")
@@ -3409,15 +3436,215 @@ def require_component_command(command, message, input_text=None, timeout=COMPONE
     return output
 
 
+def probe_opkg(binary):
+    outputs = []
+    for argument in ("--version", "list-installed"):
+        try:
+            result = subprocess.run([str(binary), argument], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=15, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {"state": "error", "message": f"Не удалось проверить opkg ({argument}): {error}"}
+        if result.returncode in (-11, 139):
+            return {"state": "segfault", "message": f"opkg {argument}: Segmentation fault (139)"}
+        if result.returncode:
+            return {"state": "error", "message": f"opkg {argument}: код {result.returncode}"}
+        outputs.append(result.stdout.decode("utf-8", "replace"))
+    return {"state": "ok", "message": "opkg исправен", "version": outputs[0].strip(), "packages": outputs[1]}
+
+
+def opkg_repair_identity():
+    # The configuration only selects an architecture, never a download host or path.
+    feeds = set()
+    for line in OPKG_CONFIG.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[:2] in (["src", "entware"], ["src/gz", "entware"]):
+            feeds.add(urllib.parse.urlsplit(fields[2]).path.rstrip("/").rsplit("/", 1)[-1])
+    if len(feeds) != 1 or next(iter(feeds)) not in OPKG_FEEDS:
+        raise RuntimeError("Не удалось однозначно определить поддерживаемый репозиторий Entware")
+    feed = next(iter(feeds))
+    machine, elf_class, endian, _ = OPKG_FEEDS[feed]
+    if (not platform.machine().lower().startswith(machine)
+            or sys.byteorder != ("little" if endian == 1 else "big")
+            or struct.calcsize("P") != (8 if elf_class == 2 else 4)):
+        raise RuntimeError("Архитектура репозитория не соответствует роутеру")
+    with OPKG_STATUS.open("rb") as source:
+        database = source.read(OPKG_MAX_BYTES + 1)
+    if len(database) > OPKG_MAX_BYTES:
+        raise RuntimeError("База пакетов Entware слишком велика для безопасной проверки")
+    records = [record for record in re.split(r"\n\s*\n", database.decode("utf-8", "replace"))
+               if re.search(r"^Package: opkg\s*$", record, re.M)]
+    versions = re.findall(r"^Version: (\S+)\s*$", records[0], re.M) if len(records) == 1 else []
+    if len(versions) != 1:
+        raise RuntimeError("Не удалось определить установленную версию opkg из базы пакетов")
+    version = versions[0]
+    revision = re.search(r"[~-]([0-9a-f]{7,40})(?:-\d+)?$", version, re.I)
+    if not revision:
+        raise RuntimeError("Ревизию установленного opkg нельзя надёжно проверить; требуется ручное восстановление")
+    return feed, version, revision.group(1).lower(), hashlib.sha256(database).digest()
+
+
+def get_opkg_health():
+    if not OPKG_BINARY.is_file():
+        return {"state": "unavailable", "message": "opkg не найден", "repairAvailable": False}
+    result = probe_opkg(OPKG_BINARY)
+    status = {"state": result["state"], "message": result["message"], "repairAvailable": False}
+    if result["state"] == "segfault":
+        try:
+            feed, _, _, _ = opkg_repair_identity()
+            status.update(repairAvailable=True, architecture=feed)
+        except (OSError, ValueError, RuntimeError) as error:
+            status["message"] += f". Автовосстановление недоступно: {error}"
+    return status
+
+
+def require_opkg_health():
+    health = get_opkg_health()
+    # Nonstandard/legacy installations without /opt/bin/opkg retain the native XKeen flow.
+    if health["state"] == "unavailable":
+        return
+    if health["state"] != "ok":
+        raise RuntimeError(f"{health['message']}. Обновление XKeen отменено; откройте Обслуживание → Entware")
+    if shutil.disk_usage(OPKG_BINARY.parent).free < 1024 * 1024:
+        raise RuntimeError("Недостаточно свободного места на разделе Entware для обновления XKeen")
+
+
+def download_opkg_candidate(feed, candidate):
+    if feed not in OPKG_FEEDS:
+        raise RuntimeError("Неподдерживаемый репозиторий Entware")
+    # No user-provided URL, curlrc, HTTP fallback, redirects or disabled TLS validation.
+    result = subprocess.run(["/opt/bin/curl", "-q", "-4", "--proto", "=https", "--fail", "--silent",
+                             "--show-error", "--max-time", "60", "--max-filesize", str(OPKG_MAX_BYTES),
+                             "--output", str(candidate), f"https://bin.entware.net/{feed}/installer/opkg"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=70, check=False)
+    if result.returncode or not candidate.is_file() or not 20 <= candidate.stat().st_size <= OPKG_MAX_BYTES:
+        raise RuntimeError("Не удалось безопасно загрузить opkg из официального репозитория Entware")
+    with candidate.open("rb") as source:
+        header = source.read(20)
+    _, elf_class, endian, machine = OPKG_FEEDS[feed]
+    if (header[:4] != b"\x7fELF" or header[4:6] != bytes((elf_class, endian))
+            or int.from_bytes(header[18:20], "little" if endian == 1 else "big") != machine):
+        raise RuntimeError("Загруженный opkg не соответствует архитектуре Entware")
+    candidate.chmod(0o700)
+
+
+def verify_opkg_candidate(binary, version, revision):
+    result = probe_opkg(binary)
+    commit = re.search(r"\bopkg version\s+([0-9a-f]{7,40})\b", result.get("version", ""), re.I)
+    if (result["state"] != "ok" or not commit or not commit.group(1).lower().startswith(revision)
+            or f"opkg - {version}" not in result.get("packages", "").splitlines()):
+        raise RuntimeError("Загруженный opkg не подтвердил установленную ревизию и чтение базы пакетов")
+
+
+def ensure_opkg_idle():
+    if snapshot_active_xkeen_command_job():
+        raise RuntimeError("Завершите активную команду XKeen перед восстановлением opkg")
+    for process in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if process.read_text().strip() == "opkg":
+                raise RuntimeError("opkg уже выполняется; повторите восстановление позже")
+        except OSError:
+            continue
+
+
+def sync_opkg_directory():
+    descriptor = os.open(OPKG_BINARY.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def repair_opkg():
+    ensure_opkg_idle()
+    health = get_opkg_health()
+    if health["state"] == "ok":
+        append_component_action_output("opkg исправен; замена не требуется")
+        return
+    if health["state"] != "segfault" or not health["repairAvailable"]:
+        raise RuntimeError(health["message"])
+    original = OPKG_BINARY.lstat()
+    if (not stat.S_ISREG(original.st_mode) or original.st_uid != 0 or original.st_mode & 0o7022
+            or not 20 <= original.st_size <= OPKG_MAX_BYTES):
+        raise RuntimeError("Небезопасный тип, владелец или права файла opkg; восстановление отменено")
+    if shutil.disk_usage(OPKG_BINARY.parent).free < OPKG_MAX_BYTES + original.st_size:
+        raise RuntimeError("Недостаточно места для временного файла и резервной копии opkg")
+    identity = opkg_repair_identity()
+    feed, version, revision, _ = identity
+    original_hash = hashlib.sha256(OPKG_BINARY.read_bytes()).digest()
+    with tempfile.TemporaryDirectory(prefix=".mihui-opkg-", dir=str(OPKG_BINARY.parent)) as folder:
+        candidate = Path(folder) / "opkg"
+        update_component_action_state(phase="download", message="Загружаем совместимый opkg")
+        download_opkg_candidate(feed, candidate)
+        verify_opkg_candidate(candidate, version, revision)
+        candidate_hash = hashlib.sha256(candidate.read_bytes()).digest()
+        ensure_opkg_idle()
+        current = OPKG_BINARY.lstat()
+        if (opkg_repair_identity() != identity or (current.st_dev, current.st_ino, current.st_mode,
+                current.st_uid, current.st_gid, current.st_mtime_ns, current.st_size) != (original.st_dev,
+                original.st_ino, original.st_mode, original.st_uid, original.st_gid, original.st_mtime_ns, original.st_size)
+                or hashlib.sha256(OPKG_BINARY.read_bytes()).digest() != original_hash):
+            raise RuntimeError("Entware изменился во время проверки; восстановление отменено")
+        candidate.chmod(stat.S_IMODE(original.st_mode))
+        if hasattr(os, "chown"):
+            os.chown(candidate, original.st_uid, original.st_gid)
+        backup = OPKG_BINARY.with_name(f"opkg.mihui-backup-{uuid.uuid4().hex}")
+        shutil.copy2(OPKG_BINARY, backup)
+        if hasattr(os, "chown"):
+            os.chown(backup, original.st_uid, original.st_gid)
+        if hashlib.sha256(backup.read_bytes()).digest() != original_hash:
+            raise RuntimeError("Не удалось проверить резервную копию opkg")
+        for path in (candidate, backup):
+            with path.open("r+b") as source:
+                os.fsync(source.fileno())
+        sync_opkg_directory()
+        append_component_action_output(f"Резервная копия: {backup}")
+        ensure_opkg_idle()
+        if opkg_repair_identity() != identity or hashlib.sha256(OPKG_BINARY.read_bytes()).digest() != original_hash:
+            raise RuntimeError("Entware изменился перед заменой; восстановление отменено")
+        update_component_action_state(phase="install", message="Заменяем opkg без остановки сервисов")
+        os.replace(candidate, OPKG_BINARY)
+        try:
+            sync_opkg_directory()
+            if hashlib.sha256(OPKG_BINARY.read_bytes()).digest() != candidate_hash:
+                raise RuntimeError("Контрольная сумма opkg после замены не совпадает")
+            verify_opkg_candidate(OPKG_BINARY, version, revision)
+        except Exception as error:
+            try:
+                shutil.copy2(backup, candidate)
+                if hasattr(os, "chown"):
+                    os.chown(candidate, original.st_uid, original.st_gid)
+                if hashlib.sha256(candidate.read_bytes()).digest() != original_hash:
+                    raise RuntimeError("Контрольная сумма резервной копии opkg не совпадает")
+                with candidate.open("r+b") as source:
+                    os.fsync(source.fileno())
+                os.replace(candidate, OPKG_BINARY)
+                sync_opkg_directory()
+            except (OSError, RuntimeError) as rollback_error:
+                raise RuntimeError(f"Не удалось вернуть opkg; резервная копия: {backup}") from rollback_error
+            raise RuntimeError("Проверка после замены не прошла; исходный opkg восстановлен") from error
+        append_component_action_output("opkg восстановлен; версия и база пакетов проверены")
+
+
 def run_component_action(app_dir, request_data):
     with component_action_lock:
         lifecycle = ExitStack()
         try:
             component = request_data["component"]
             action = request_data["action"]
-            if action != "geo-update" and component != "xkeen-ui":
+            if (component == "xkeen" and action in {"update", "channel"}) or (
+                    component == "all" and any(item["component"] == "xkeen" for item in request_data["updates"])):
+                require_opkg_health()
+            if action != "geo-update" and component not in {"xkeen-ui", "entware"}:
                 lifecycle.enter_context(suspend_dns_capture(app_dir))
-            if component == "all":
+            if component == "entware":
+                if action == "repair":
+                    repair_opkg()
+                else:
+                    health = get_opkg_health()
+                    if health["state"] != "ok":
+                        raise RuntimeError(health["message"])
+                    append_component_action_output(health["message"])
+            elif component == "all":
                 run_all_component_updates(app_dir, request_data["updates"])
             elif component == "xkeen-ui":
                 run_xkeen_ui_restart()
