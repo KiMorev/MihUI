@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import shutil
 import shlex
@@ -26,14 +27,18 @@ def shell_path(path):
 
 @unittest.skipUnless(SH, "POSIX shell is required for updater fixture tests")
 class MihuiUpdaterServiceTests(unittest.TestCase):
-    def run_update(self, directory, template, owned=True, init_from_env=False):
+    def run_update(self, directory, template, owned=True, init_from_env=False, failed_health=False):
         # Keep quotes and shell metacharacters in the actual install path.
         app_dir = directory / "mihui 'quoted' $(literal) &"
         app_dir.mkdir()
         (app_dir / "www").mkdir()
         (app_dir / "www" / "index.html").write_text("old interface", encoding="utf-8")
+        (app_dir / "mihui_server.py").write_text("# old server\n", encoding="utf-8")
+        (app_dir / "VERSION").write_text("v1\n", encoding="utf-8")
+        (app_dir / "bin").mkdir()
+        (app_dir / "bin" / "old-helper").write_text("old", encoding="utf-8")
         init_script = directory / "S99mihui"
-        old_script = '#!/bin/sh\nMIHUI_INIT_OWNER="KiMorev/MihUI"\nexit 99\n'
+        old_script = '#!/bin/sh\nMIHUI_INIT_OWNER="KiMorev/MihUI"\nexit 0\n'
         if not owned:
             old_script = "#!/bin/sh\n# Unrelated service\nexit 99\n"
         init_script.write_text(old_script, encoding="utf-8")
@@ -50,9 +55,14 @@ class MihuiUpdaterServiceTests(unittest.TestCase):
         (package / "www").mkdir(parents=True)
         (package / "cgi-bin").mkdir()
         (package / "www" / "index.html").write_text("new interface", encoding="utf-8")
+        (package / "www" / "app.js").write_text("// app", encoding="utf-8")
+        (package / "www" / "styles.css").write_text("/* app */", encoding="utf-8")
         (package / "cgi-bin" / "mihui-update").write_text("#!/bin/sh\n", encoding="utf-8")
         (package / "cgi-bin" / "mihui-service").write_text(template, encoding="utf-8")
         (package / "mihui_server.py").write_text("# new server\n", encoding="utf-8")
+        (package / "VERSION").write_text("v2\n", encoding="utf-8")
+        (package / "bin").mkdir()
+        (package / "bin" / "new-helper").write_text("new", encoding="utf-8")
         archive = directory / "release.tar.gz"
         with tarfile.open(archive, "w:gz") as handle:
             handle.add(package, arcname="package")
@@ -67,6 +77,7 @@ class MihuiUpdaterServiceTests(unittest.TestCase):
             f"PATH={shlex.quote(shell_path(shell_bin))}:$PATH\n"
             + before
             + '\ndownload_package_archive() { DOWNLOADED_ARCHIVE="$MIHUI_FIXTURE_ARCHIVE"; }\n'
+            + '\nverify_update_service() { [ "$MIHUI_TEST_FAILED_HEALTH" = 0 ] || grep -q v1 "$APP_DIR/VERSION"; }\n'
             + 'if [ "${REQUEST_METHOD:-POST}" != "POST" ]; then'
             + main,
             encoding="utf-8",
@@ -90,6 +101,7 @@ class MihuiUpdaterServiceTests(unittest.TestCase):
             TMPDIR=shell_path(directory),
             MIHUI_TEST_SHELL=shell_path(Path(SH)),
             MIHUI_TEST_SHELL_LOG=shell_path(directory / "shell-calls.log"),
+            MIHUI_TEST_FAILED_HEALTH="1" if failed_health else "0",
         )
         result = subprocess.run(
             [SH, shell_path(runner)],
@@ -133,6 +145,24 @@ class MihuiUpdaterServiceTests(unittest.TestCase):
             self.assertTrue(shell_calls[1].startswith(shell_path(init_script) + ".new."))
             self.assertEqual(shell_calls[2:], [shell_path(init_script), "restart"])
             self.assertEqual((app_dir / "www" / "index.html").read_text(), "new interface")
+            self.assertEqual(json.loads((app_dir / "update-result.json").read_text(encoding="utf-8"))["phase"], "complete")
+
+    def test_failed_health_restores_previous_panel_and_reports_failure(self):
+        template = '#!/bin/sh\nMIHUI_INIT_OWNER="KiMorev/MihUI"\nAPP_DIR=__MIHUI_APP_DIR__\nexit 0\n'
+        with tempfile.TemporaryDirectory() as temp_dir:
+            app_dir, init_script, old_script, output = self.run_update(Path(temp_dir), template, failed_health=True)
+            self.assertIn('"ok":false', output)
+            self.assertEqual((app_dir / "www" / "index.html").read_text(), "old interface")
+            self.assertEqual((app_dir / "mihui_server.py").read_text(), "# old server\n")
+            self.assertEqual((app_dir / "VERSION").read_text(), "v1\n")
+            self.assertTrue((app_dir / "bin" / "old-helper").is_file())
+            self.assertFalse((app_dir / "bin" / "new-helper").exists())
+            self.assertEqual(init_script.read_text(), old_script)
+            status = json.loads((app_dir / "update-result.json").read_text(encoding="utf-8"))
+            self.assertFalse(status["running"])
+            self.assertFalse(status["ok"])
+            self.assertEqual(status["phase"], "failed")
+            self.assertFalse(list(app_dir.glob("update-backup.*")))
 
     def test_update_refuses_to_replace_unrelated_service(self):
         template = '#!/bin/sh\nMIHUI_INIT_OWNER="KiMorev/MihUI"\nAPP_DIR=__MIHUI_APP_DIR__\n'

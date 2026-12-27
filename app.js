@@ -15,6 +15,7 @@ const YAML_HTTP_URL_PATTERN = /https?:\/\/[^\s"'<>[\]{},]+/gi;
 const CONFIG_CHECK_STORAGE_KEY = 'webmihomo.lastSuccessfulConfigCheck';
 const MIHUI_UPDATE_CHECK_RETRY_DELAYS_MS = [3000, 10000, 30000];
 const SERVICE_HEALTH_REFRESH_MS = 30000;
+const routerPollBackoff = new Map();
 const PROVIDER_STATUS_REFRESH_MS = 5 * 60 * 1000;
 const RESOURCE_MONITOR_REFRESH_MS = 30000;
 const RESOURCE_MONITOR_HISTORY_HOURS = 24;
@@ -1107,6 +1108,7 @@ els.dnsObservationDownload?.addEventListener('click', downloadDnsObservation);
 els.rulesMetric.addEventListener('click', openOverviewCheck);
 els.overviewHealthAction.addEventListener('click', openOverviewHealthTarget);
 els.downloadWarning.addEventListener('click', focusDiagnosticsPanel);
+document.querySelector('#egressCheckButton')?.addEventListener('click', checkEgressInfo);
 els.sectionTabs.forEach((button) => button.addEventListener('click', () => setActiveSection(button.dataset.section)));
 els.sectionTargets.forEach((button) => button.addEventListener('click', () => {
   if (button.dataset.providerViewTarget) setProviderView(button.dataset.providerViewTarget);
@@ -1231,7 +1233,7 @@ function setInterfaceMode(mode) {
   state.simpleGroups.pollTimer = 0;
   if (simple) {
     loadSimpleGroups();
-    state.simpleGroups.pollTimer = window.setInterval(loadSimpleGroups, 30000);
+    state.simpleGroups.pollTimer = window.setInterval(() => pollRouterStatus('groups', 30000, loadSimpleGroups), 30000);
   }
   updateMobileSectionTabsVisibility();
   if (returningToAdvanced && state.routerApiAvailable) {
@@ -1252,9 +1254,11 @@ async function loadSimpleGroups() {
         .sort((left, right) => Number(/^DNS(?:$|-)/i.test(left.name)) - Number(/^DNS(?:$|-)/i.test(right.name)))
       : [];
     view.error = '';
+    return true;
   } catch {
     view.items = [];
     view.error = 'Не удалось получить группы. Проверьте подключение к роутеру.';
+    return false;
   } finally {
     view.loading = false;
     renderSimpleGroups();
@@ -2973,7 +2977,48 @@ async function stopXkeenCommand() {
   }
 }
 
+async function checkEgressInfo() {
+  const button = document.querySelector('#egressCheckButton');
+  const status = document.querySelector('#egressStatus');
+  if (!button || !status || button.disabled) return;
+  button.disabled = true;
+  status.textContent = 'Проверка выходного IP…';
+  try {
+    const result = await apiJson('/api/egress', { method: 'POST', headers: { 'X-Mihui-Action': 'egress-check' } });
+    const fields = [result.ip, result.country, result.city, result.asn, result.organization].filter(Boolean);
+    const time = new Date(result.checkedAt * 1000).toLocaleTimeString('ru-RU');
+    status.textContent = fields.join(' · ') + ' — ' + result.source + ', ' + time + (result.cached ? ' (недавняя проверка)' : '');
+  } catch (error) {
+    status.textContent = error?.data?.message || 'Не удалось проверить выходной IP через Mihomo.';
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// Browser polling only; router-side monitoring remains unchanged.
+async function pollRouterStatus(key, interval, load) {
+  if (document.hidden) return;
+  const previous = routerPollBackoff.get(key) || { failures: 0, next: 0, running: false };
+  if (previous.running || Date.now() < previous.next) return;
+  const entry = { ...previous, running: true };
+  routerPollBackoff.set(key, entry);
+  let result;
+  try {
+    result = await load();
+  } catch {
+    result = false;
+  } finally {
+    if (result === true) { entry.failures = 0; entry.next = 0; }
+    if (result === false) {
+      entry.failures += 1;
+      entry.next = Date.now() + Math.min(interval * 2 ** Math.min(entry.failures, 3), 600000);
+    }
+    entry.running = false;
+  }
+}
+
 async function loadServiceHealth(options = {}) {
+  if (state.serviceHealth.loading) return;
   if (typeof fetch !== 'function' || window.location?.protocol === 'file:') {
     renderServiceHealth();
     return;
@@ -2988,6 +3033,7 @@ async function loadServiceHealth(options = {}) {
       mihomo: normalizeServiceStatus(data.services?.mihomo),
     };
     state.serviceHealth.checkedAt = Number(data.checkedAt) || Math.floor(Date.now() / 1000);
+    return true;
   } catch (error) {
     const detail = error?.message || String(error);
     if (!state.serviceHealth.checkedAt) {
@@ -2998,6 +3044,7 @@ async function loadServiceHealth(options = {}) {
       state.serviceHealth.checkedAt = Math.floor(Date.now() / 1000);
     }
     if (!options.silent) showMessage('Не удалось обновить статусы сервисов.', { severity: 'warning', details: detail });
+    return false;
   } finally {
     state.serviceHealth.loading = false;
     renderServiceHealth();
@@ -3072,7 +3119,7 @@ function formatServiceHealthTime(value) {
 function startServiceHealthPolling() {
   if (typeof window.setInterval !== 'function') return;
   window.setInterval(() => {
-    if (!document.hidden) loadServiceHealth({ silent: true });
+    pollRouterStatus('services', SERVICE_HEALTH_REFRESH_MS, () => loadServiceHealth({ silent: true }));
     if (!document.hidden && state.activeSection === 'dns') loadDnsObservation();
   }, SERVICE_HEALTH_REFRESH_MS);
   if (typeof document.addEventListener === 'function') {
@@ -3086,7 +3133,7 @@ function startProviderStatusPolling() {
   if (typeof window.setInterval !== 'function') return;
   window.setInterval(() => {
     if (!document.hidden && state.routerApiAvailable && !state.providerStatusLoading) {
-      loadProviderStatuses({ silent: true });
+      pollRouterStatus('providers', PROVIDER_STATUS_REFRESH_MS, () => loadProviderStatuses({ silent: true }));
     }
   }, PROVIDER_STATUS_REFRESH_MS);
 }
@@ -3852,6 +3899,7 @@ function setConfigCheckBusy(isBusy) {
 }
 
 async function loadProviderStatuses(options = {}) {
+  if (state.providerStatusLoading) return;
   if (!state.routerApiAvailable || typeof fetch !== 'function') return;
   state.providerStatusLoading = true;
   render();
@@ -3862,9 +3910,11 @@ async function loadProviderStatuses(options = {}) {
     (data.providers || []).forEach((provider) => {
       if (provider?.name) state.providerStatuses[provider.name] = provider;
     });
+    return true;
   } catch (error) {
     state.providerStatuses = {};
     if (!options.silent) showMessage(`Не удалось получить статусы подписок: ${error?.message || error}`);
+    return false;
   } finally {
     state.providerStatusLoading = false;
     render();
@@ -3872,6 +3922,7 @@ async function loadProviderStatuses(options = {}) {
 }
 
 async function loadResourceMonitor(options = {}) {
+  if (state.resourceMonitor.loading) return;
   if (!state.routerApiAvailable || typeof fetch !== 'function') return;
   state.resourceMonitor.loading = true;
   renderResourceMonitor();
@@ -3884,10 +3935,12 @@ async function loadResourceMonitor(options = {}) {
     state.resourceMonitor.smartSupport = data.smartSupport || null;
     state.resourceMonitor.events = Array.isArray(data.events) ? data.events : [];
     state.resourceMonitor.checking = Boolean(data.job?.running);
+    return true;
   } catch (error) {
     if (!options.silent) {
       showMessage(`Не удалось получить состояние мониторинга: ${error?.message || error}`, { severity: 'error' });
     }
+    return false;
   } finally {
     state.resourceMonitor.loading = false;
     renderResourceMonitor();
@@ -3898,7 +3951,7 @@ function startResourceMonitorPolling() {
   if (typeof window.setInterval !== 'function') return;
   if (state.resourceMonitor.pollTimer) window.clearInterval(state.resourceMonitor.pollTimer);
   state.resourceMonitor.pollTimer = window.setInterval(() => {
-    if (!document.hidden && state.routerApiAvailable) loadResourceMonitor({ silent: true });
+    if (!document.hidden && state.routerApiAvailable) pollRouterStatus('resources', RESOURCE_MONITOR_REFRESH_MS, () => loadResourceMonitor({ silent: true }));
   }, RESOURCE_MONITOR_REFRESH_MS);
 }
 
@@ -5463,6 +5516,7 @@ function getWhitelistMonitorDraft() {
 }
 
 async function loadWhitelistMonitor(options = {}) {
+  if (state.whitelistMonitor.loading) return;
   if (!state.routerApiAvailable || typeof fetch !== 'function') return;
   state.whitelistMonitor.loading = true;
   renderWhitelistMonitor();
@@ -5478,6 +5532,7 @@ async function loadWhitelistMonitor(options = {}) {
     if (!state.whitelistMonitor.dirty) {
       state.whitelistMonitor.draft = cloneWhitelistMonitorSettings(state.whitelistMonitor.config);
     }
+    return true;
   } catch (error) {
     state.whitelistMonitor.error = error?.message || String(error);
     if (!options.silent) {
@@ -5485,6 +5540,7 @@ async function loadWhitelistMonitor(options = {}) {
         severity: 'error',
       });
     }
+    return false;
   } finally {
     state.whitelistMonitor.loading = false;
     renderWhitelistMonitor();
@@ -5497,7 +5553,7 @@ function startWhitelistMonitorPolling() {
   state.whitelistMonitor.pollTimer = window.setInterval(() => {
     const shouldRefresh = state.activeSection === 'whitelist' || state.whitelistMonitor.config?.enabled;
     if (!document.hidden && state.routerApiAvailable && shouldRefresh) {
-      loadWhitelistMonitor({ silent: true });
+      pollRouterStatus('whitelist', WHITELIST_MONITOR_REFRESH_MS, () => loadWhitelistMonitor({ silent: true }));
     }
   }, WHITELIST_MONITOR_REFRESH_MS);
 }
@@ -17488,6 +17544,7 @@ function showMihuiUpdateProgress(status) {
     { phase: 'download', label: 'Скачивание' },
     { phase: 'extract', label: 'Распаковка' },
     { phase: 'replace', label: 'Замена файлов' },
+    { phase: 'verify', label: 'Проверка запуска' },
   ];
   const currentIndex = Math.max(0, steps.findIndex((step) => step.phase === phase));
   const rawProgress = Number(status?.progress);

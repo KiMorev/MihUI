@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import hmac
 import html
+import http.client
 import io
 import ipaddress
 import json
@@ -523,7 +524,7 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.handle_update_check()
             return
         if route == "/api/update/status":
-            self.send_json(HTTPStatus.OK, snapshot_update_state())
+            self.send_json(HTTPStatus.OK, snapshot_update_state(self.app_dir))
             return
         if route == "/api/github/status":
             self.send_json(HTTPStatus.OK, {"ok": True, **get_github_status(self.app_dir)})
@@ -615,6 +616,12 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/update/start":
             self.handle_update_start()
+            return
+        if route == "/api/egress":
+            if self.headers.get("X-Mihui-Action") != "egress-check":
+                self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "message": "Не подтверждена проверка IP"})
+            else:
+                self.send_json(HTTPStatus.OK, get_egress_info(self.app_dir))
             return
         if route == "/api/mihui/restart":
             self.handle_mihui_restart()
@@ -820,9 +827,17 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Некорректный RCI-токен"})
 
     def handle_update_start(self):
+        if snapshot_update_state(self.app_dir)["running"]:
+            self.send_json(HTTPStatus.CONFLICT, snapshot_update_state(self.app_dir))
+            return
         with update_lock:
             if update_state["running"]:
                 self.send_json(HTTPStatus.CONFLICT, dict(update_state))
+                return
+            try:
+                (self.app_dir / "update-result.json").unlink(missing_ok=True)
+            except OSError:
+                self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Не удалось сбросить состояние обновления"})
                 return
             update_state.update(
                 {
@@ -2388,6 +2403,61 @@ def mihomo_api_request(app_dir, path, method="GET", payload=None, timeout=10):
     if not raw.strip():
         return {}
     return json.loads(raw)
+
+
+EGRESS_CACHE_TTL = 15
+egress_lock = threading.Lock()
+egress_cache = {}
+
+
+def request_egress_json(port, host, path):
+    # Explicit HTTP CONNECT to the local Mihomo port: never fall back to direct access.
+    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=ssl.create_default_context())
+    connection.set_tunnel(host, 443)
+    try:
+        connection.request("GET", path, headers={"Host": host, "Accept": "application/json", "User-Agent": "MihUI"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("HTTP error")
+        raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Response too large")
+        return json.loads(raw)
+    finally:
+        connection.close()
+
+
+def get_egress_info(app_dir):
+    with egress_lock:
+        now = int(time.time())
+        key = str(app_dir)
+        if egress_cache.get("key") == key and now - egress_cache["checkedAt"] < egress_cache["ttl"]:
+            return {**egress_cache["result"], "cached": True}
+        result = {"ok": False, "message": "Не удалось определить выходной IP через Mihomo", "checkedAt": now}
+        try:
+            config = mihomo_api_request(app_dir, "/configs", timeout=4)
+            port = int(config.get("mixed-port") or config.get("port") or 0)
+            if not 0 < port <= 65535:
+                raise ValueError("HTTP proxy not enabled")
+        except Exception:
+            result["message"] = "HTTP/mixed-порт Mihomo недоступен"
+        else:
+            for host, path in (("ipapi.co", "/json/"), ("api.ip2location.io", "/"), ("api.ipify.org", "/?format=json")):
+                try:
+                    data = request_egress_json(port, host, path)
+                    address = str(ipaddress.ip_address(data["ip"]))
+                    fields = {"country": data.get("country_name"), "city": data.get("city") or data.get("city_name"),
+                              "asn": data.get("asn") or data.get("as"), "organization": data.get("org") or data.get("as_name")}
+                    candidate = {"ok": True, "ip": address, "source": host, "checkedAt": int(time.time()),
+                              **{name: str(value)[:200] for name, value in fields.items() if value}}
+                    result = candidate
+                    if candidate.get("country") or host == "api.ipify.org":
+                        break
+                except Exception:
+                    continue
+        egress_cache.clear()
+        egress_cache.update(key=key, checkedAt=now, ttl=EGRESS_CACHE_TTL if result["ok"] else 30, result=result)
+        return result
 
 
 def get_services_status(app_dir):
@@ -12300,12 +12370,26 @@ def normalize_selected_group_proxy(proxy):
     }
 
 
+provider_names_cache_lock = threading.Lock()
+provider_names_cache = {}
+
+
 def get_config_proxy_provider_names(app_dir):
     config_path = get_config_path(app_dir)
     if not config_path.is_file():
         return set()
-    text = config_path.read_text(encoding="utf-8", errors="replace")
-    return {normalize_provider_name(name) for name in parse_proxy_provider_names(text)}
+    with provider_names_cache_lock:
+        before = config_path.stat()
+        identity = (str(config_path), before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        if provider_names_cache.get("identity") == identity:
+            return set(provider_names_cache["names"])
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+        names = {normalize_provider_name(name) for name in parse_proxy_provider_names(text)}
+        after = config_path.stat()
+        if (after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == identity[1:]:
+            provider_names_cache.clear()
+            provider_names_cache.update(identity=identity, names=frozenset(names))
+        return names
 
 
 def parse_proxy_provider_names(text):
@@ -12773,7 +12857,7 @@ def report_update_progress(progress_file, callback, previous=""):
         return previous
 
     phase, _, raw_progress = value.partition("\t")
-    if phase not in {"download", "extract", "replace"}:
+    if phase not in {"download", "extract", "replace", "verify"}:
         return previous
     try:
         progress = max(0, min(100, int(raw_progress))) if raw_progress else None
@@ -12808,12 +12892,23 @@ def parse_cgi_response(raw):
     return status, headers, body
 
 
-def snapshot_update_state():
+def snapshot_update_state(app_dir=None):
+    if app_dir is not None:
+        try:
+            result = json.loads((app_dir / "update-result.json").read_text(encoding="utf-8"))
+            if (isinstance(result, dict) and result.get("phase") in {"verify", "complete", "failed"}
+                    and 0 <= time.time() - result["finishedAt"] < 600):
+                return result
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
     with update_lock:
         return dict(update_state)
 
 
 def initialize_update_state(app_dir):
+    if (app_dir / "update-result.json").is_file():
+        # The updater persists its actual outcome; VERSION mtime alone is not proof of success.
+        return
     version_file = app_dir / "VERSION"
     try:
         modified_at = int(version_file.stat().st_mtime)

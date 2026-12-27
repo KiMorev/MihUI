@@ -20,6 +20,13 @@ DOWNLOADED_CHECKSUM=""
 LOCK_DIR="${TMPDIR:-/tmp}/mihui-update.lock"
 PROGRESS_FILE="${MIHUI_PROGRESS_FILE:-}"
 SERVICE_NEW=""
+ROLLBACK_DIR=""
+NEW_WWW=""
+OLD_WWW=""
+TRANSACTION_ACTIVE=0
+LOCK_OWNED=0
+RESTART_ATTEMPTED=0
+UPDATE_RESULT="$APP_DIR/update-result.json"
 
 [ -f /opt/etc/profile ] && . /opt/etc/profile
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
@@ -31,6 +38,9 @@ SERVICE_NEW=""
 respond_json() {
   status="$1"
   body="$2"
+  # A service restart closes the original HTTP server's pipe. Release the lock
+  # before writing the response, even if the caller no longer exists.
+  cleanup
   printf 'Status: %s\r\n' "$status"
   printf 'Content-Type: application/json\r\n'
   printf 'Cache-Control: no-store\r\n'
@@ -40,17 +50,91 @@ respond_json() {
 }
 
 fail() {
+  if [ "$TRANSACTION_ACTIVE" = 1 ]; then
+    if rollback_update; then
+      respond_json "500 Internal Server Error" '{"ok":false,"message":"Обновление не удалось, предыдущая версия восстановлена"}'
+    fi
+    respond_json "500 Internal Server Error" '{"ok":false,"message":"Ошибка восстановления MihUI; резервная копия сохранена"}'
+  fi
   respond_json "500 Internal Server Error" "{\"ok\":false,\"message\":\"$1\"}"
 }
 
 cleanup() {
+  [ "$TRANSACTION_ACTIVE" = 0 ] || rollback_update || true
   [ -n "$SERVICE_NEW" ] && rm -f "$SERVICE_NEW"
+  [ -n "$NEW_WWW" ] && rm -rf "$NEW_WWW"
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
-  if [ -d "$LOCK_DIR" ]; then
+  if [ "$LOCK_OWNED" = 1 ] && [ -d "$LOCK_DIR" ]; then
     rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_OWNED=0
   fi
+}
+
+record_update_result() {
+  printf '{"running":%s,"ok":%s,"phase":"%s","message":%s,"startedAt":%s,"finishedAt":%s}\n' \
+    "$1" "$2" "$3" "\"$4\"" "$UPDATE_STARTED" "$(date +%s)" > "$UPDATE_RESULT.$" &&
+    mv "$UPDATE_RESULT.$" "$UPDATE_RESULT"
+}
+
+backup_update() {
+  ROLLBACK_DIR=$(mktemp -d "$APP_DIR/update-backup.XXXXXX") || return 1
+  for item in www mihui_server.py VERSION bin uninstall.sh; do
+    if [ -e "$APP_DIR/$item" ]; then
+      cp -pR "$APP_DIR/$item" "$ROLLBACK_DIR/$item" || { rm -rf "$ROLLBACK_DIR"; return 1; }
+    fi
+  done
+  cp -p "$INIT_SCRIPT" "$ROLLBACK_DIR/init-script" || { rm -rf "$ROLLBACK_DIR"; return 1; }
+  TRANSACTION_ACTIVE=1
+}
+
+rollback_update() {
+  TRANSACTION_ACTIVE=0
+  restored=1
+  if [ "$RESTART_ATTEMPTED" = 1 ]; then
+    sh "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+  fi
+  for item in www mihui_server.py VERSION bin uninstall.sh; do
+    rm -rf "$APP_DIR/$item" || restored=0
+    if [ -e "$ROLLBACK_DIR/$item" ]; then
+      cp -pR "$ROLLBACK_DIR/$item" "$APP_DIR/$item" || restored=0
+    fi
+  done
+  cp -p "$ROLLBACK_DIR/init-script" "$INIT_SCRIPT" || restored=0
+  if [ "$restored" = 1 ] && [ "$RESTART_ATTEMPTED" = 1 ]; then
+    sh "$INIT_SCRIPT" restart >/dev/null 2>&1 && verify_update_service || restored=0
+  fi
+  if [ "$restored" = 1 ]; then
+    record_update_result false false failed "Обновление не удалось, предыдущая версия восстановлена" || true
+    rm -rf "$ROLLBACK_DIR"
+    [ -z "$OLD_WWW" ] || rm -rf "$OLD_WWW"
+    return 0
+  fi
+  record_update_result false false failed "Ошибка восстановления MihUI; резервная копия сохранена" || true
+  return 1
+}
+
+verify_update_service() {
+  # A supervisor PID alone does not mean the HTTP server is ready.
+  "${MIHUI_PYTHON_BIN:-/opt/bin/python3}" - "${MIHUI_PORT:-9878}" <<'PY'
+import json, sys, time, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+url = 'http://127.0.0.1:' + sys.argv[1] + '/api/update/status'
+deadline = time.monotonic() + 25
+successes = 0
+while time.monotonic() < deadline:
+    try:
+        with opener.open(url, timeout=2) as response:
+            status = json.loads(response.read(65536))
+        successes = successes + 1 if isinstance(status, dict) and 'running' in status else 0
+        if successes >= 2:
+            sys.exit(0)
+    except Exception:
+        successes = 0
+    time.sleep(1)
+sys.exit(1)
+PY
 }
 
 trap cleanup EXIT
@@ -362,6 +446,8 @@ fi
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   respond_json "409 Conflict" '{"ok":false,"message":"Обновление уже выполняется"}'
 fi
+LOCK_OWNED=1
+UPDATE_STARTED=$(date +%s)
 
 TMP_DIR=$(make_tmp_dir)
 download_package_archive || fail "Не удалось загрузить пакет обновления"
@@ -370,6 +456,8 @@ extract_archive "$DOWNLOADED_ARCHIVE" "$TMP_DIR/package" || fail "Не удал�
 PACKAGE_DIR=$(select_package_dir "$TMP_DIR/package") || fail "Структура загруженного пакета не поддерживается"
 
 [ -f "$PACKAGE_DIR/www/index.html" ] || fail "В пакете отсутствует www/index.html"
+[ -f "$PACKAGE_DIR/www/app.js" ] || fail "В пакете отсутствует www/app.js"
+[ -f "$PACKAGE_DIR/www/styles.css" ] || fail "В пакете отсутствует www/styles.css"
 [ -f "$PACKAGE_DIR/cgi-bin/mihui-update" ] || fail "В пакете отсутствует cgi-bin/mihui-update"
 [ -f "$PACKAGE_DIR/cgi-bin/mihui-service" ] || fail "В пакете отсутствует cgi-bin/mihui-service"
 [ -f "$PACKAGE_DIR/mihui_server.py" ] || fail "В пакете отсутствует mihui_server.py"
@@ -385,6 +473,7 @@ cp -R "$PACKAGE_DIR/www/." "$NEW_WWW/" || fail "Не удалось скопир
 cp -R "$PACKAGE_DIR/cgi-bin/." "$NEW_WWW/cgi-bin/" || fail "Не удалось скопировать CGI-скрипты"
 chmod +x "$NEW_WWW/cgi-bin/mihui-update"
 chmod +x "$NEW_WWW/cgi-bin/mihui-service"
+backup_update || fail "Не удалось создать резервную копию MihUI"
 
 if [ -f "$PACKAGE_DIR/uninstall.sh" ]; then
   cp "$PACKAGE_DIR/uninstall.sh" "$APP_DIR/uninstall.sh" || fail "Не удалось скопировать скрипт удаления"
@@ -406,8 +495,11 @@ mv "$NEW_WWW" "$WWW_DIR" || fail "Не удалось заменить файл�
 rm -rf "$OLD_WWW"
 replace_service_script
 
-if [ -x "$INIT_SCRIPT" ]; then
-  ( sleep 2; sh "$INIT_SCRIPT" restart >/dev/null 2>&1 ) &
-fi
+record_update_result true null verify "Проверка запуска MihUI" || fail "Не удалось сохранить состояние обновления"
+RESTART_ATTEMPTED=1
+sh "$INIT_SCRIPT" restart >/dev/null 2>&1 && verify_update_service || fail "Новая версия MihUI не запустилась"
+record_update_result false true complete "MihUI обновлён" || fail "Не удалось сохранить результат обновления"
+TRANSACTION_ACTIVE=0
+rm -rf "$ROLLBACK_DIR"
 
 respond_json "200 OK" '{"ok":true,"message":"MihUI обновлён"}'

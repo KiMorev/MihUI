@@ -479,11 +479,15 @@ for (const source of SOURCES) {
 
     const [heading, list] = app.els.messageBox.children;
     assert.equal(heading.textContent, 'MihUI обновляется');
-    assert.equal(list.children.length, 3);
+    assert.equal(list.children.length, 4);
     assert.match(list.children[0].className, /is-complete/);
     assert.match(list.children[1].className, /is-current/);
     assert.match(list.children[2].className, /is-pending/);
+    assert.match(list.children[3].className, /is-pending/);
     assert.equal(list.children[0].children[2].textContent, '100%');
+    const verifying = loadApp(source);
+    verifying.showMihuiUpdateProgress({ phase: 'verify' });
+    assert.match(verifying.els.messageBox.children[1].children[3].className, /is-current/);
   });
 
   test(`${source.name}: prepares resource monitoring groups and inserts rules before MATCH`, () => {

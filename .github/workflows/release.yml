@@ -2,6 +2,8 @@ name: Release UI
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -9,7 +11,20 @@ permissions:
   contents: write
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate updater and UI
+        run: |
+          sh -n router/cgi-bin/mihui-update
+          python3 -m unittest discover -s tests -p 'test_mihui_updater_service.py'
+          python3 -m unittest discover -s tests -p 'test_egress_and_update_state.py'
+          node --test
+
   release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: validate
     runs-on: ubuntu-latest
 
     steps:

@@ -237,6 +237,13 @@
           <span class="overview-whitelist-status-action">Открыть <span aria-hidden="true">→</span></span>
         </button>
 
+        <section class="panel" aria-labelledby="egressTitle">
+          <div class="panel-head">
+            <h2 id="egressTitle">Выходное соединение Mihomo</h2>
+            <button id="egressCheckButton" class="button compact" type="button">Проверить IP</button>
+          </div>
+          <p id="egressStatus" aria-live="polite">Проверка через HTTP/mixed-порт Mihomo; результат зависит от маршрута запроса. IP передаётся сервису геолокации.</p>
+        </section>
         <section class="overview-flow panel" aria-label="Путь конфигурации">
           <div class="overview-flow-steps">
           <button class="overview-step" type="button" data-section-target="providers">
