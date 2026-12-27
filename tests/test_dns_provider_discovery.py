@@ -54,7 +54,8 @@ class DnsProviderDiscoveryTests(unittest.TestCase):
         ) as build:
             result = server.discover_provider_dns_servers()
         proxy.assert_called_once_with({})
-        build.assert_called_once_with("proxy-disabled")
+        self.assertEqual(build.call_args.args[0], "proxy-disabled")
+        self.assertIsInstance(build.call_args.args[1], server.RciNoRedirect)
         request = opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "http://127.0.0.1:79/rci/show/ip/name-server")
         self.assertEqual(request.get_method(), "GET")

@@ -487,7 +487,7 @@
               </div>
               <span class="xkeen-file-count" data-xkeen-file-count="xkeenConfig">JSONC</span>
             </header>
-            <p class="xkeen-file-description">Пользовательские политики маршрутизации XKeen в формате JSON с комментариями.</p>
+            <p class="xkeen-file-description">Пользовательские политики маршрутизации XKeen в формате JSON с комментариями. Токен RCI скрыт и сохраняется на роутере.</p>
             <div class="xkeen-file-editor-shell">
               <pre class="xkeen-file-highlight" data-xkeen-file-highlight="xkeenConfig" aria-hidden="true"></pre>
               <textarea id="xkeenConfigEditor" class="xkeen-file-editor" data-xkeen-file="xkeenConfig" spellcheck="false" aria-label="Конфигурация xkeen.json" disabled></textarea>
@@ -553,6 +553,22 @@
               <button id="systemMaintenanceButton" class="button compact" type="button">Обслуживание</button>
             </div>
           </div>
+        </section>
+
+        <section class="panel settings-panel" aria-labelledby="rciSettingsTitle">
+          <div class="panel-head">
+            <h2 id="rciSettingsTitle">Авторизация RCI</h2>
+          </div>
+          <form id="rciTokenForm" class="settings-form">
+            <p id="rciTokenStatus" class="github-settings-note" role="status" aria-live="polite">Откройте раздел «Система», чтобы проверить авторизацию.</p>
+            <label for="rciToken">Токен MihUI (ручной ввод)</label>
+            <input id="rciToken" type="password" autocomplete="new-password" spellcheck="false" maxlength="512" required placeholder="Введите токен роутера" />
+            <div class="panel-actions">
+              <button id="rciTokenSaveButton" class="button primary compact" type="submit" disabled>Сохранить</button>
+              <button id="rciTokenCheckButton" class="button compact" type="button" disabled>Проверить / получить токен</button>
+            </div>
+            <p class="github-settings-note">При необходимости MihUI создаёт собственный токен автоматически. Если это не удалось, создайте токен в разделе роутера «Пользователи и доступ».</p>
+          </form>
         </section>
 
         <section class="panel settings-panel" aria-labelledby="githubSettingsTitle">

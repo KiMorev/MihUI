@@ -421,6 +421,8 @@ github_api_lock = threading.RLock()
 github_api_states = {}
 github_release_cache = {}
 xkeen_files_lock = threading.Lock()
+rci_token_lock = threading.Lock()
+rci_retry_after = {}
 xkeen_command_jobs_lock = threading.Lock()
 xkeen_command_jobs = {}
 resource_smart_support_cache = {}
@@ -496,7 +498,7 @@ class MihuiHandler(SimpleHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         route = self.path.split("?", 1)[0]
-        if route in {PROVIDER_ADAPTER_PATH, PROVIDER_ADAPTER_HWID_PATH, XRAY_PROVIDER_ADAPTER_PATH}:
+        if route in {PROVIDER_ADAPTER_PATH, PROVIDER_ADAPTER_HWID_PATH, XRAY_PROVIDER_ADAPTER_PATH, "/api/rci/token"}:
             original_requestline = self.requestline
             self.requestline = f"{self.command} {route} {self.request_version}"
             try:
@@ -525,6 +527,9 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/github/status":
             self.send_json(HTTPStatus.OK, {"ok": True, **get_github_status(self.app_dir)})
+            return
+        if route == "/api/rci/status":
+            self.send_json(HTTPStatus.OK, ensure_rci_token(self.app_dir))
             return
         if route == "/api/services/status":
             self.send_json(HTTPStatus.OK, get_services_status(self.app_dir))
@@ -598,6 +603,9 @@ class MihuiHandler(SimpleHTTPRequestHandler):
         route = self.path.split("?", 1)[0]
         if route in {"/api/github/token", "/api/github/check"}:
             self.handle_github_settings(route)
+            return
+        if route == "/api/rci/token":
+            self.handle_rci_token()
             return
         if route == "/api/config/save":
             self.handle_config_save()
@@ -797,6 +805,19 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Некорректный токен GitHub"})
         except OSError:
             self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "message": "Не удалось сохранить настройку GitHub"})
+
+    def handle_rci_token(self):
+        if self.headers.get("X-Mihui-Action") != "rci-token":
+            self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "message": "Не указан служебный заголовок подтверждения операции"})
+            return
+        try:
+            payload = self.read_json_body()
+            if not isinstance(payload, dict) or ("token" in payload and not valid_rci_token(payload["token"])):
+                raise ValueError()
+            result = ensure_rci_token(self.app_dir, manual_token=payload.get("token"), force=True)
+            self.send_json(HTTPStatus.OK, result)
+        except (TypeError, ValueError):
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Некорректный RCI-токен"})
 
     def handle_update_start(self):
         with update_lock:
@@ -1609,7 +1630,7 @@ def backup_path_by_name(app_dir, name):
     return path
 
 
-def write_text_atomic(path, text):
+def write_text_atomic(path, text, mode=None):
     path = Path(path)
     with atomic_write_lock:
         descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -1617,7 +1638,7 @@ def write_text_atomic(path, text):
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 stream.write(text)
                 stream.flush()
-                os.chmod(temporary, path.stat().st_mode & 0o777 if path.exists() else 0o644)
+                os.chmod(temporary, mode if mode is not None else (path.stat().st_mode & 0o777 if path.exists() else 0o644))
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
             try:
@@ -1680,13 +1701,21 @@ def read_xkeen_network_file(path, default=""):
     return path.read_text(encoding="utf-8", errors="replace"), True
 
 
-def get_xkeen_network_files(app_dir):
+def get_xkeen_network_files(app_dir, include_secrets=False):
     paths = get_xkeen_network_file_paths(app_dir)
     contents = {}
     files = {}
+    masked_error = False
     for key, definition in XKEEN_NETWORK_FILE_DEFS.items():
         text, exists = read_xkeen_network_file(paths[key], definition["default"])
         contents[key] = text
+        if key == "xkeenConfig" and not include_secrets:
+            try:
+                text = mask_xkeen_rci_token(text)
+            except ValueError:
+                if has_xkeen_rci_field(text):
+                    text = "// Не удалось безопасно скрыть токен. Исправьте xkeen.json на роутере.\n"
+                    masked_error = True
         files[key] = {
             "name": definition["name"],
             "path": str(paths[key]),
@@ -1695,6 +1724,10 @@ def get_xkeen_network_files(app_dir):
         }
 
     validation = validate_xkeen_network_files(contents)
+    if masked_error:
+        validation["ok"] = False
+        validation["errors"].append({"file": "xkeenConfig", "line": 1,
+                                     "message": "Не удалось безопасно скрыть токен. Исправьте xkeen.json на роутере."})
     return {
         "ok": True,
         "available": bool(find_xkeen_binary(app_dir)),
@@ -1815,6 +1848,103 @@ def strip_json_comments(text):
     return "".join(result)
 
 
+XKEEN_RCI_MASK = "<скрыто MihUI>"
+
+
+def has_xkeen_rci_field(text):
+    if "rci_token" in text:
+        return True
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
+        try:
+            if json.loads(match.group()) == "rci_token":
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def xkeen_rci_token_span(text):
+    source = strip_json_comments(text)
+    decoder = json.JSONDecoder()
+    data = json.loads(source)
+    if not isinstance(data, dict):
+        raise ValueError("Некорректный xkeen.json")
+
+    def member(start, name):
+        index = start + 1
+        found = None
+        while True:
+            index = re.match(r"\s*", source[index:]).end() + index
+            if source[index] == "}":
+                return found
+            key, index = decoder.raw_decode(source, index)
+            index = source.index(":", index) + 1
+            index += re.match(r"\s*", source[index:]).end()
+            value, end = decoder.raw_decode(source, index)
+            if key == name:
+                if found is not None:
+                    raise ValueError("Повторяющееся поле в xkeen.json")
+                found = (index, end, value)
+            index = end + re.match(r"\s*", source[end:]).end()
+            if source[index] == "}":
+                return found
+            index += 1
+
+    xkeen = member(len(source) - len(source.lstrip()), "xkeen")
+    if xkeen and isinstance(xkeen[2], dict):
+        return member(xkeen[0], "rci_token")
+    return None
+
+
+def mask_xkeen_rci_token(text):
+    span = xkeen_rci_token_span(text)
+    if not span or span[2] in (None, ""):
+        return text
+    start, end, token = span
+    masked = text[:start] + json.dumps(XKEEN_RCI_MASK, ensure_ascii=False) + text[end:]
+    if isinstance(token, str) and len(token) >= 16 and token in masked:
+        raise ValueError("Повторное значение токена в xkeen.json")
+    return masked
+
+
+def preserve_xkeen_rci_token(original, edited):
+    try:
+        old = xkeen_rci_token_span(original)
+    except ValueError:
+        if has_xkeen_rci_field(original):
+            raise
+        old = None
+    new = xkeen_rci_token_span(edited)
+    if old and old[2] not in (None, ""):
+        if not new or new[2] != XKEEN_RCI_MASK:
+            raise ValueError("Поле xkeen.rci_token защищено: оставьте скрытое значение без изменений.")
+        return edited[:new[0]] + original[old[0]:old[1]] + edited[new[1]:]
+    if new and new[2] not in (None, ""):
+        raise ValueError("Настраивайте токен XKeen на роутере, не в редакторе MihUI.")
+    return edited
+
+
+def redact_xkeen_restart_result(result, config):
+    try:
+        span = xkeen_rci_token_span(config)
+    except ValueError:
+        return result
+    token = span[2] if span else None
+    if not isinstance(token, str) or not token:
+        return result
+
+    def redact(value):
+        if isinstance(value, str):
+            return value.replace(token, XKEEN_RCI_MASK)
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        return value
+
+    return redact(result)
+
+
 def validate_xkeen_json(text):
     errors = []
     policy_count = 0
@@ -1903,10 +2033,22 @@ def restore_xkeen_network_files(originals):
 
 
 def save_xkeen_network_files(app_dir, changes, restart=True):
-    current = get_xkeen_network_files(app_dir)
+    current = get_xkeen_network_files(app_dir, include_secrets=True)
     if not current["available"]:
         return {"ok": False, "message": "XKeen не найден"}
 
+    changes = dict(changes)
+    if "xkeenConfig" in changes:
+        errors, _ = validate_xkeen_json(changes["xkeenConfig"])
+        if errors:
+            return {"ok": False, "message": "Исправьте ошибки перед сохранением", "errors": errors}
+        try:
+            changes["xkeenConfig"] = preserve_xkeen_rci_token(
+                current["files"]["xkeenConfig"]["text"], changes["xkeenConfig"])
+        except ValueError:
+            return {"ok": False, "message": "Не удалось безопасно сохранить xkeen.json",
+                    "errors": [{"file": "xkeenConfig", "line": 1,
+                                "message": "Поле rci_token должно оставаться скрытым; проверьте синтаксис JSON."}]}
     contents = {key: item["text"] for key, item in current["files"].items()}
     contents.update(changes)
     validation = validate_xkeen_network_files(contents)
@@ -1934,7 +2076,11 @@ def save_xkeen_network_files(app_dir, changes, restart=True):
     try:
         for key in changed_keys:
             paths[key].parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(paths[key], changes[key])
+            span = xkeen_rci_token_span(changes[key]) if key == "xkeenConfig" else None
+            if span and span[2]:
+                write_text_atomic(paths[key], changes[key], mode=0o600)
+            else:
+                write_text_atomic(paths[key], changes[key])
     except Exception as error:
         restore_xkeen_network_files(originals)
         return {"ok": False, "message": f"Не удалось сохранить файлы: {error}"}
@@ -1942,7 +2088,7 @@ def save_xkeen_network_files(app_dir, changes, restart=True):
     restart_result = None
     if restart:
         binary = find_xkeen_binary(app_dir)
-        restart_result = run_xkeen_restart(app_dir, binary)
+        restart_result = redact_xkeen_restart_result(run_xkeen_restart(app_dir, binary), contents["xkeenConfig"])
         if not restart_result["ok"]:
             rollback_errors = restore_xkeen_network_files(originals)
             rollback_restart = run_xkeen_restart(app_dir, binary)
@@ -9501,19 +9647,141 @@ def parse_provider_dns_servers(payload):
     }
 
 
-def discover_provider_dns_servers():
-    request = urllib.request.Request(
-        "http://127.0.0.1:79/rci/show/ip/name-server", headers={"Accept": "application/json"}
-    )
+class RciNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def valid_rci_token(token):
+    return isinstance(token, str) and bool(re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,512}", token))
+
+
+def read_rci_token(app_dir):
+    if app_dir is None:
+        return ""
     try:
-        # The local RCI request must not pass through an environment HTTP proxy.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=2) as response:
-            data = response.read(256 * 1024 + 1)
-        if len(data) > 256 * 1024:
-            raise ValueError("Ответ локального API роутера слишком большой.")
-        return parse_provider_dns_servers(json.loads(data))
+        token = (Path(app_dir) / "rci-token").read_text(encoding="utf-8").strip()
+        return token if valid_rci_token(token) else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
+def rci_request(path, token=""):
+    request = urllib.request.Request("http://127.0.0.1:79/rci/" + path, headers={"Accept": "application/json"})
+    if token:
+        request.add_header("X-NDMA-TKN", token)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RciNoRedirect())
+    with opener.open(request, timeout=2) as response:
+        data = response.read(256 * 1024 + 1)
+    if len(data) > 256 * 1024:
+        raise ValueError("Ответ локального API роутера слишком большой.")
+    return json.loads(data)
+
+
+def probe_rci_token(token="", path="show/version"):
+    try:
+        data = rci_request(path, token)
+        if path == "show/version" and not (isinstance(data, dict) and isinstance(data.get("release"), str)):
+            return 0, None
+        return 200, data
     except urllib.error.HTTPError as error:
+        error.close()
+        return error.code, None
+    except (urllib.error.URLError, OSError, ValueError, RecursionError):
+        return 0, None
+
+
+def generate_rci_token(app_dir):
+    result = run_dns_tool(find_dns_tool(app_dir, "ndmc"), ["-c", "authentication token generate MihUI"], timeout=5)
+    if not result["ok"]:
+        return ""
+    match = re.search(r"(?m)^[ \t]*value:[ \t]*(?:\r?\n[ \t]*)?([^\s]+)", result.get("output", ""))
+    token = match.group(1) if match else ""
+    return token if valid_rci_token(token) else ""
+
+
+def ensure_rci_token(app_dir, manual_token=None, force=False, required_path=None):
+    if manual_token is not None and not valid_rci_token(manual_token):
+        raise ValueError("Некорректный RCI-токен")
+    path = Path(app_dir) / "rci-token"
+    with rci_token_lock:
+        token = read_rci_token(app_dir)
+
+        def status(state, message):
+            return {"ok": state in {"active", "not-required"}, "state": state,
+                    "configured": bool(read_rci_token(app_dir)), "message": message}
+
+        def probe(value=""):
+            return probe_rci_token(value, required_path) if required_path else probe_rci_token(value)
+
+        def firmware_needs_token(data):
+            release = re.match(r"(\d+)\.(\d+)", data.get("release", "")) if isinstance(data, dict) else None
+            return bool(release and tuple(map(int, release.groups())) >= (5, 2))
+
+        if manual_token is not None:
+            code, _ = probe(manual_token)
+            if code != 200:
+                return status("error", "Введённый RCI-токен не подтверждён роутером.")
+            try:
+                write_text_atomic(path, manual_token + "\n", mode=0o600)
+            except OSError:
+                return status("error", "Не удалось сохранить RCI-токен.")
+            rci_retry_after.pop(path, None)
+            return status("active", "RCI-токен сохранён и проверен.")
+
+        code, data = probe(token)
+        if code in (401, 403):
+            # Do not create a credential on a transient authentication or network error.
+            code, data = probe(token)
+        if code == 200 and token:
+            return status("active", "RCI-токен работает.")
+        if code == 200:
+            # Older firmware permits local RCI without a token.
+            if required_path or not firmware_needs_token(data):
+                return status("not-required", "Токен для локального RCI не требуется.")
+        elif code in (401, 403):
+            if token:
+                plain_code, plain_data = probe()
+                if plain_code == 200 and (required_path or not firmware_needs_token(plain_data)):
+                    return status("not-required", "Токен для локального RCI не требуется.")
+                if plain_code not in (200, 401, 403):
+                    return status("unavailable", "Локальный RCI недоступен.")
+        else:
+            return status("unavailable", "Локальный RCI недоступен.")
+
+        if not force and time.monotonic() < rci_retry_after.get(path, 0):
+            return status("manual-required", "Автоматическое создание не подтверждено. Можно ввести токен вручную.")
+        rci_retry_after[path] = time.monotonic() + 300
+        new_token = generate_rci_token(app_dir)
+        if not new_token:
+            return status("manual-required", "Не удалось создать токен автоматически. Создайте токен MihUI в настройках роутера.")
+        try:
+            # Keep a generated token even if the verification is temporarily unavailable.
+            write_text_atomic(path, new_token + "\n", mode=0o600)
+        except OSError:
+            return status("error", "Не удалось сохранить созданный RCI-токен.")
+        if probe(new_token)[0] != 200:
+            return status("error", "Токен создан, но роутер пока не подтвердил его.")
+        rci_retry_after.pop(path, None)
+        return status("active", "RCI-токен MihUI создан и проверен.")
+
+
+def discover_provider_dns_servers(app_dir=None):
+    try:
+        try:
+            data = rci_request("show/ip/name-server", read_rci_token(app_dir))
+        except urllib.error.HTTPError as error:
+            if app_dir is None or error.code not in (401, 403):
+                raise
+            error.close()
+            status = ensure_rci_token(app_dir, required_path="show/ip/name-server")
+            if status["state"] not in {"active", "not-required"}:
+                raise
+            token = read_rci_token(app_dir) if status["state"] == "active" else ""
+            data = rci_request("show/ip/name-server", token)
+        return parse_provider_dns_servers(data)
+    except urllib.error.HTTPError as error:
+        error.close()
         message = f"Локальный API роутера недоступен (HTTP {error.code})."
     except (urllib.error.URLError, OSError, TimeoutError):
         message = "Не удалось получить DNS провайдера через локальный API роутера."
@@ -9552,7 +9820,7 @@ def collect_dns_protection_capabilities(app_dir, proxy_group="", lan_interfaces=
     ndmc = run_dns_tool(tools["ndmc"], ["-c", "show running-config"])
     running_config = ndmc.get("output", "") if ndmc["ok"] else ""
     router_dns = parse_router_dns_settings(running_config, available=ndmc["ok"])
-    router_dns["provider"].update(discover_provider_dns_servers())
+    router_dns["provider"].update(discover_provider_dns_servers(app_dir))
     dns_override = any(
         strip_yaml_comment(line).strip() == "opkg dns-override"
         for line in running_config.splitlines()
@@ -12575,17 +12843,24 @@ def initialize_update_state(app_dir):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--app-dir", required=True)
+    parser.add_argument("--setup-rci", action="store_true")
     args = parser.parse_args()
 
     app_dir = Path(args.app_dir).resolve()
+    if args.setup_rci:
+        print(ensure_rci_token(app_dir)["message"], flush=True)
+        return
+    if args.port is None:
+        parser.error("--port is required unless --setup-rci is used")
     www_dir = app_dir / "www"
     initialize_update_state(app_dir)
     initialize_resource_monitor(app_dir)
     initialize_whitelist_monitor(app_dir)
     initialize_dns_protection(app_dir)
     initialize_dns_lab(app_dir)
+    threading.Thread(target=ensure_rci_token, args=(app_dir,), daemon=True).start()
 
     handler = lambda *handler_args, **handler_kwargs: MihuiHandler(
         *handler_args,

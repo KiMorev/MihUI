@@ -613,6 +613,8 @@ fi
 
 write_env_file
 write_init_script
+# The native SSH session may have ndmc access which the background service lacks.
+"$PYTHON_BIN" "$INSTALL_DIR/mihui_server.py" --app-dir "$INSTALL_DIR" --setup-rci || true
 if ! sh "$INIT_SCRIPT" restart; then
   show_service_log
   fail "MihUI files were installed, but service did not start"

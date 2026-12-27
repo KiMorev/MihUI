@@ -1035,6 +1035,13 @@ els.githubTokenForm.addEventListener('submit', (event) => {
 });
 els.githubTokenCheckButton.addEventListener('click', () => updateGithubSettings('check'));
 els.githubTokenDeleteButton.addEventListener('click', () => updateGithubSettings('delete'));
+const rciTokenForm = document.querySelector('#rciTokenForm');
+let rciSettingsBusy = false;
+rciTokenForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  loadRciSettings('save');
+});
+document.querySelector('#rciTokenCheckButton')?.addEventListener('click', () => loadRciSettings('check'));
 els.changesJumpButton.addEventListener('click', focusChangesPanel);
 els.recommendationsJumpButton.addEventListener('click', focusConnectionSettingsPanel);
 els.mobileChangesButton.addEventListener('click', focusChangesPanel);
@@ -1378,7 +1385,10 @@ function setActiveSection(section, options = {}) {
     if (section === 'system' && !state.xkeenCommands.loaded && !state.xkeenCommands.loading) {
       loadXkeenCommands({ silent: true });
     }
-    if (section === 'system') loadGithubSettings();
+    if (section === 'system') {
+      loadGithubSettings();
+      loadRciSettings();
+    }
     updateMobileSectionTabsVisibility();
     centerActiveMobileSectionTab();
   };
@@ -1968,6 +1978,35 @@ async function updateGithubSettings(action) {
     els.githubToken.value = '';
     state.github.busy = false;
     renderGithubSettings();
+  }
+}
+
+async function loadRciSettings(action = '') {
+  if (rciSettingsBusy || window.location?.protocol === 'file:' || !rciTokenForm) return;
+  const input = document.querySelector('#rciToken');
+  const status = document.querySelector('#rciTokenStatus');
+  const save = document.querySelector('#rciTokenSaveButton');
+  const check = document.querySelector('#rciTokenCheckButton');
+  const token = action === 'save' ? input.value.trim() : '';
+  if (action === 'save' && !token) return;
+  rciSettingsBusy = true;
+  input.disabled = save.disabled = check.disabled = true;
+  status.textContent = 'Проверяем авторизацию RCI…';
+  try {
+    const data = await apiJson(action ? '/api/rci/token' : '/api/rci/status', action ? {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Mihui-Action': 'rci-token' },
+      body: JSON.stringify(action === 'save' ? { token } : {}),
+    } : undefined);
+    status.textContent = data.message;
+    status.dataset.error = String(!data.ok);
+  } catch (error) {
+    status.textContent = error?.data?.message || 'Авторизация RCI недоступна.';
+    status.dataset.error = 'true';
+  } finally {
+    if (action === 'save') input.value = '';
+    input.disabled = save.disabled = check.disabled = false;
+    rciSettingsBusy = false;
   }
 }
 
