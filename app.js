@@ -9550,6 +9550,7 @@ function collectChanges(activeProviders) {
   const structuralChanges = [];
   const modelChanges = [];
   ['lgbm-auto-update', 'lgbm-update-interval'].forEach((key) => {
+    if (!state.outputText) return;
     const before = splitLines(state.originalText).find((line) => parseTopLevelKeyValueLine(line)?.key === key);
     const after = splitLines(state.outputText).find((line) => parseTopLevelKeyValueLine(line)?.key === key);
     if (before === after) return;
@@ -11407,7 +11408,7 @@ function applyNodeNameFilter(provider, key, rawValue, node) {
     showMessage('Проверьте выражение: оно не распознаётся.', { severity: 'error' });
     return;
   }
-  applyNodeProviderRule(provider, key, value);
+  if (applyNodeProviderRule(provider, key, value) === null) return;
   state.selectedProviderName = provider.name;
   render();
   focusNodeActionTrigger(node, 'name');
@@ -11431,7 +11432,7 @@ function applyNodeProtocolExclude(provider, protocol, node) {
   }
 
   const impact = getNodeProtocolImpact(provider.name, protocol);
-  applyNodeProviderRule(provider, 'excludeType', protocol);
+  if (applyNodeProviderRule(provider, 'excludeType', protocol) === null) return;
   state.selectedProviderName = provider.name;
   render();
   focusNodeActionTrigger(node, 'protocol');
@@ -11445,7 +11446,38 @@ function applyNodeProviderRule(provider, key, value) {
   const nextValue = key === 'excludeType'
     ? appendPipeValue(provider[key], value)
     : appendNodeNamePattern(provider[key], value);
-  updateProvider(provider, key, nextValue);
+  const text = state.outputText;
+  if (!text) {
+    showMessage(validateModel()[0] || 'Нет итогового YAML для изменения фильтра.', { severity: 'error' });
+    return null;
+  }
+  const newline = text.match(/\r\n?|\n/)?.[0] || '\n';
+  const lines = text.split(newline);
+  const section = findTopSection(lines, 'proxy-providers');
+  const headers = [];
+  for (let i = section?.start + 1; i < section?.end; i++) {
+    if (isProviderHeaderLine(lines[i]) && parseKeyValueLine(lines[i], 2).key === provider.name) headers.push(i);
+  }
+  if (headers.length !== 1) {
+    showMessage(`Не удалось однозначно найти подписку ${provider.name} в YAML.`, { severity: 'error' });
+    return null;
+  }
+  const [yamlKey, flag] = {
+    filter: ['filter', 'hasFilter'],
+    excludeFilter: ['exclude-filter', 'hasExcludeFilter'],
+    excludeType: ['exclude-type', 'hasExcludeType'],
+  }[key];
+  const start = headers[0] + 1;
+  let i = start;
+  while (i < section.end && !isProviderHeaderLine(lines[i]) && parseKeyValueLine(lines[i], 4)?.key !== yamlKey) i++;
+  if (i < section.end && !isProviderHeaderLine(lines[i])) {
+    lines[i] = replaceYamlLineValue(lines[i], formatScalar(nextValue));
+  } else {
+    lines.splice(start, 0, `    ${yamlKey}: ${formatScalar(nextValue)}`);
+  }
+  provider[key] = nextValue;
+  provider[flag] = true;
+  setOutputText(lines.join(newline));
   return nextValue;
 }
 

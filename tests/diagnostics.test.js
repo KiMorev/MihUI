@@ -253,6 +253,7 @@ function hydrate(app, yaml) {
   const rulesSection = app.findTopSection(lines, 'rules');
 
   app.state.originalText = yaml;
+  app.state.outputText = yaml;
   app.state.hasProvidersSection = Boolean(providersSection);
   app.state.hasGroupsSection = Boolean(groupsSection);
   app.state.hasRulesSection = Boolean(rulesSection);
@@ -2945,6 +2946,27 @@ rules:
     assert.match(app.state.outputText, /\n    filter: EU\s*\n/);
     assert.match(app.state.outputText, /\n    exclude-filter: NL\s*\n/);
     assert.match(app.state.outputText, /\n    exclude-type: vless\s*\n/);
+  });
+
+  test(`${source.name}: node filters only patch the selected subscription in the current YAML`, () => {
+    const app = loadApp(source);
+    const yaml = [
+      'lgbm-auto-update: false', 'lgbm-update-interval: 24', 'proxy-providers:',
+      '  other:', '    filter: EU', '  accessbyme:', '    type: http', '    filter: US # keep',
+      'proxy-groups:', '  - name: TEST', '    type: select', '    use: [accessbyme]', '',
+    ].join('\r\n');
+    const [, provider] = hydrate(app, yaml);
+    const draft = yaml.replace('filter: EU', 'filter: NL');
+    app.state.outputText = draft;
+    app.applyNodeProviderRule(provider, 'excludeFilter', 'Германия');
+    const expected = draft.replace('    type: http', '    exclude-filter: "Германия"\r\n    type: http');
+    assert.equal(app.state.outputText, expected);
+    app.applyNodeProviderRule(provider, 'filter', 'UK');
+    assert.equal(app.state.outputText, expected.replace('US #', '"US`UK" #'));
+    app.state.outputText = '';
+    assert.equal(app.applyNodeProviderRule(provider, 'filter', 'DE'), null);
+    assert.equal(provider.filter, 'US`UK');
+    assert.ok(!app.collectChanges(app.state.providers).some(section => section.title === 'Модель LightGBM'));
   });
 
   test(`${source.name}: preserves node name expressions when appending provider rules`, () => {
