@@ -6381,6 +6381,15 @@ body.component-manager-open {
   min-height: 36px;
 }
 
+.xkeen-service-log {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  margin: 0;
+}
+
 .settings-form {
   display: grid;
   gap: 12px;

@@ -1044,6 +1044,39 @@ rciTokenForm?.addEventListener('submit', (event) => {
   loadRciSettings('save');
 });
 document.querySelector('#rciTokenCheckButton')?.addEventListener('click', () => loadRciSettings('check'));
+const xkeenJournalForm = document.querySelector('#xkeenJournalForm');
+const xkeenBackupForm = document.querySelector('#xkeenBackupForm');
+let xkeenSettingsData = null;
+let xkeenSettingsBusy = false;
+document.querySelector('#xkeenJournalPanel')?.addEventListener('toggle', (event) => {
+  if (event.target.open) loadXkeenSettings();
+});
+document.querySelector('#xkeenJournalRefresh')?.addEventListener('click', () => loadXkeenSettings());
+xkeenJournalForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  loadXkeenSettings({ logging: {
+    mode: document.querySelector('#xkeenJournalMode').value,
+    level: document.querySelector('#xkeenJournalLevel').value,
+    maxKb: document.querySelector('#xkeenJournalSize').valueAsNumber,
+  } });
+});
+xkeenBackupForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const count = document.querySelector('#xkeenBackupCount').valueAsNumber;
+  if (count > 0 && !window.confirm('При следующем успешном создании копии XKeen удалит лишние старые копии соответствующего типа. Продолжить?')) return;
+  loadXkeenSettings({ maxCount: count });
+});
+document.querySelector('#xkeenJournalDownload')?.addEventListener('click', () => {
+  if (!xkeenSettingsData?.log) return;
+  const url = URL.createObjectURL(new Blob([xkeenSettingsData.log], { type: 'text/plain;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'xkeen-service.log';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+});
 els.changesJumpButton.addEventListener('click', focusChangesPanel);
 els.recommendationsJumpButton.addEventListener('click', focusConnectionSettingsPanel);
 els.mobileChangesButton.addEventListener('click', focusChangesPanel);
@@ -1170,6 +1203,7 @@ els.componentAdvancedButtons.forEach((button) => button.addEventListener('click'
   const expanded = button.getAttribute('aria-expanded') === 'true';
   button.setAttribute('aria-expanded', String(!expanded));
   if (panel) panel.hidden = expanded;
+  if (panel?.id === 'xkeenAdvancedPanel' && !expanded) loadXkeenSettings();
 }));
 els.componentRollbackButtons.forEach((button) => button.addEventListener('click', () => rollbackComponent(button.dataset.componentRollback)));
 els.xkeenChannelOptions.forEach((button) => button.addEventListener('click', () => selectXkeenChannel(button.dataset.xkeenChannel)));
@@ -2012,6 +2046,57 @@ async function loadRciSettings(action = '') {
     if (action === 'save') input.value = '';
     input.disabled = save.disabled = check.disabled = false;
     rciSettingsBusy = false;
+  }
+}
+
+async function loadXkeenSettings(changes = null) {
+  if (xkeenSettingsBusy || !xkeenJournalForm || !xkeenBackupForm || window.location?.protocol === 'file:') return;
+  if (changes && (state.xkeenFiles.saving || getChangedXkeenNetworkFileKeys().length)) {
+    showMessage('Сначала сохраните или отмените изменения файлов XKeen.', { severity: 'warning' });
+    return;
+  }
+  const journalStatus = document.querySelector('#xkeenJournalStatus');
+  const backupStatus = document.querySelector('#xkeenBackupStatus');
+  const controls = [...xkeenJournalForm.elements, ...xkeenBackupForm.elements, document.querySelector('#xkeenJournalRefresh')];
+  const download = document.querySelector('#xkeenJournalDownload');
+  xkeenSettingsBusy = true;
+  controls.forEach((control) => { control.disabled = true; });
+  journalStatus.textContent = backupStatus.textContent = changes ? 'Сохранение…' : 'Проверка поддержки…';
+  try {
+    const data = await apiJson('/api/xkeen/settings', changes ? {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Mihui-Action': 'xkeen-settings' },
+      body: JSON.stringify({ revision: xkeenSettingsData?.revision, ...changes }),
+    } : undefined);
+    xkeenSettingsData = data;
+    xkeenJournalForm.hidden = !data.supported?.logging;
+    xkeenBackupForm.hidden = !data.supported?.backups;
+    journalStatus.textContent = data.supported?.logging
+      ? (data.logError || (changes?.logging ? 'Настройки сохранены.' : 'Последние 100 записей локального журнала.'))
+      : 'Журнал службы не поддерживается установленной сборкой XKeen.';
+    backupStatus.textContent = data.supported?.backups
+      ? (changes && 'maxCount' in changes ? 'Лимит сохранён.' : 'Ротация резервных копий XKeen')
+      : 'Ротация не поддерживается установленной сборкой XKeen.';
+    if (data.logging) {
+      document.querySelector('#xkeenJournalMode').value = data.logging.mode;
+      document.querySelector('#xkeenJournalLevel').value = data.logging.level;
+      document.querySelector('#xkeenJournalSize').value = data.logging.maxKb;
+      document.querySelector('#xkeenJournalOutput').textContent = data.log || 'Локальный журнал пуст или ещё не создан.';
+    }
+    if (data.supported?.backups) document.querySelector('#xkeenBackupCount').value = data.maxCount;
+    if (changes && state.xkeenFiles.loaded && !getChangedXkeenNetworkFileKeys().length) {
+      await loadXkeenNetworkFiles({ silent: true });
+    }
+  } catch (error) {
+    journalStatus.textContent = backupStatus.textContent = error.data?.message || 'Настройки XKeen недоступны. Обновите данные.';
+    if (!changes) {
+      xkeenSettingsData = null;
+      xkeenJournalForm.hidden = xkeenBackupForm.hidden = true;
+    }
+  } finally {
+    xkeenSettingsBusy = false;
+    controls.forEach((control) => { control.disabled = false; });
+    download.disabled = !xkeenSettingsData?.log;
   }
 }
 

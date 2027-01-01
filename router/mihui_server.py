@@ -4,6 +4,7 @@ import base64
 import binascii
 import codecs
 import errno
+import filecmp
 import gzip
 import hashlib
 import hmac
@@ -562,6 +563,9 @@ class MihuiHandler(SimpleHTTPRequestHandler):
         if route == "/api/xkeen/network-files":
             self.handle_xkeen_network_files_get()
             return
+        if route == "/api/xkeen/settings":
+            self.handle_xkeen_settings()
+            return
         if route == "/api/xkeen/commands":
             self.handle_xkeen_commands_get()
             return
@@ -648,6 +652,9 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/xkeen/network-files":
             self.handle_xkeen_network_files_save()
+            return
+        if route == "/api/xkeen/settings":
+            self.handle_xkeen_settings(save=True)
             return
         if route == "/api/xkeen/commands/run":
             self.handle_xkeen_command_run()
@@ -911,8 +918,9 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(error)})
             return
 
-        with component_state_lock:
-            if component_action_state["running"]:
+        with xkeen_command_jobs_lock, component_state_lock:
+            if component_action_state["running"] or any(
+                    job.get("status") in {"queued", "running"} for job in xkeen_command_jobs.values()):
                 self.send_json(HTTPStatus.CONFLICT, {"ok": False, "message": "Операция с компонентом уже выполняется"})
                 return
             component_action_state.update(
@@ -956,6 +964,31 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, result)
 
+    def handle_xkeen_settings(self, save=False):
+        if save and self.headers.get("X-Mihui-Action") != "xkeen-settings":
+            self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "message": "Операция не подтверждена"})
+            return
+        try:
+            if save:
+                payload = self.read_json_body()
+                if not component_action_lock.acquire(blocking=False):
+                    raise ValueError("Дождитесь завершения операции XKeen")
+                try:
+                    with xkeen_command_jobs_lock:
+                        if snapshot_component_action_state().get("running") or any(
+                                job.get("status") in {"queued", "running"} for job in xkeen_command_jobs.values()):
+                            raise ValueError("Дождитесь завершения операции XKeen")
+                    with xkeen_files_lock:
+                        result = save_xkeen_settings(self.app_dir, payload)
+                finally:
+                    component_action_lock.release()
+            else:
+                result = get_xkeen_settings(self.app_dir)
+        except (OSError, ValueError) as error:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(error)})
+            return
+        self.send_json(HTTPStatus.OK, result)
+
     def handle_xkeen_network_files_save(self):
         if self.headers.get("X-Mihui-Action") != "xkeen-network-files":
             self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "message": "Не указан служебный заголовок подтверждения операции"})
@@ -968,8 +1001,19 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": str(error)})
             return
 
-        with xkeen_files_lock:
-            result = save_xkeen_network_files(self.app_dir, changes, restart=restart)
+        if not component_action_lock.acquire(blocking=False):
+            self.send_json(HTTPStatus.CONFLICT, {"ok": False, "message": "Дождитесь завершения операции XKeen"})
+            return
+        try:
+            with xkeen_command_jobs_lock:
+                if snapshot_component_action_state().get("running") or any(
+                        job.get("status") in {"queued", "running"} for job in xkeen_command_jobs.values()):
+                    self.send_json(HTTPStatus.CONFLICT, {"ok": False, "message": "Дождитесь завершения операции XKeen"})
+                    return
+            with xkeen_files_lock:
+                result = save_xkeen_network_files(self.app_dir, changes, restart=restart)
+        finally:
+            component_action_lock.release()
         if result["ok"]:
             status = HTTPStatus.OK
         elif result.get("errors"):
@@ -2724,8 +2768,7 @@ def start_xkeen_command_job(app_dir, flag):
     with xkeen_command_jobs_lock:
         _cleanup_xkeen_command_jobs_locked()
         with component_state_lock:
-            if (component_action_state["running"] and component_action_state["component"] == "entware"
-                    and component_action_state["action"] == "repair"):
+            if component_action_state["running"] or component_action_lock.locked():
                 return None
         if any(job.get("status") in {"queued", "running"} for job in xkeen_command_jobs.values()):
             return None
@@ -2894,6 +2937,161 @@ def xkeen_beta_update_available(current_timestamp, latest_timestamp):
     if not current:
         return True
     return latest > current
+
+
+def xkeen_settings_capabilities(info):
+    version = component_version_key(info.get("version"))
+    channel = normalize_xkeen_channel(info.get("channel"))
+    stamp = normalize_xkeen_build_timestamp(info.get("buildTimestamp"))
+    # Early 2.3 builds did not implement these settings. Require the builds
+    # containing the journal hardening and the final safe backup-rotation fix.
+    stable = channel == "stable" and version >= (2, 3, 0, 0, 0)
+    beta = channel == "beta" and version >= (2, 3, 0, 0, 0)
+    return {
+        "logging": stable or (beta and stamp >= "2026-12-30 12:58:12 MSK"),
+        "backups": stable or (beta and stamp >= "2027-01-01 11:58:18 MSK"),
+    }
+
+
+def xkeen_settings_config(app_dir):
+    path = get_xkeen_network_file_paths(app_dir)["xkeenConfig"]
+    text, exists = read_xkeen_network_file(path, "{}\n")
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("Повторяющиеся поля в xkeen.json")
+        return data
+    data = json.loads(strip_json_comments(text), object_pairs_hook=unique)
+    if not isinstance(data, dict) or not isinstance(data.get("xkeen", {}), dict):
+        raise ValueError("Некорректный xkeen.json")
+    return path, text, data.get("xkeen", {}), exists
+
+
+def edit_xkeen_json_setting(text, keys, value):
+    # JSONC comments are replaced by spaces of the same length by the parser.
+    # Replace only the requested value (or insert a missing member).
+    source = strip_json_comments(text)
+    decoder = json.JSONDecoder()
+    start = len(source) - len(source.lstrip())
+    for depth, wanted in enumerate(keys):
+        index = start + 1
+        count = 0
+        while True:
+            index += len(source[index:]) - len(source[index:].lstrip())
+            if source[index] == "}":
+                nested = value
+                for name in reversed(keys[depth+1:]):
+                    nested = {name: nested}
+                insertion = (", " if count else "") + json.dumps(wanted) + ": " + json.dumps(nested, ensure_ascii=False)
+                return text[:index] + insertion + text[index:]
+            key, end = decoder.raw_decode(source, index)
+            index = source.index(":", end) + 1
+            index += len(source[index:]) - len(source[index:].lstrip())
+            existing, end = decoder.raw_decode(source, index)
+            if key == wanted:
+                if depth == len(keys) - 1:
+                    return text[:index] + json.dumps(value, ensure_ascii=False) + text[end:]
+                if not isinstance(existing, dict):
+                    raise ValueError("Некорректная секция настроек XKeen")
+                start = index
+                break
+            count += 1
+            index = end + len(source[end:]) - len(source[end:].lstrip())
+            if source[index] == ",":
+                index += 1
+
+
+XKEEN_SERVICE_LOG = Path("/opt/var/log/xkeen/service.log")
+
+
+def read_xkeen_service_log(app_dir, config):
+    # Fixed location, no user-supplied path, no following log symlinks.
+    path = XKEEN_SERVICE_LOG
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Небезопасный путь журнала XKeen")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Журнал XKeen не является обычным файлом")
+        offset = max(0, info.st_size - 64 * 1024)
+        stream.seek(offset)
+        body = stream.read(64 * 1024).decode("utf-8", "replace")
+    if offset:
+        body = body.partition("\n")[2]
+    if not body.endswith("\n"):
+        body = body.rpartition("\n")[0]
+    tokens = (config.get("rci_token"), read_rci_token(app_dir))
+    for token in tokens:
+        if isinstance(token, str) and token:
+            body = body.replace(token, XKEEN_RCI_MASK)
+    body = re.sub(r'(?i)(\b(?:rci_token|X-NDMA-TKN)["\']?\s*[:=]\s*["\']?)[^\s"\',;]+',
+                  lambda match: match.group(1) + XKEEN_RCI_MASK, body)
+    return strip_ansi("\n".join(body.splitlines()[-100:]))
+
+
+def get_xkeen_settings(app_dir):
+    supported = xkeen_settings_capabilities(get_xkeen_version_info(app_dir))
+    result = {"ok": True, "supported": supported}
+    if not any(supported.values()):
+        return result
+    _, text, config, _ = xkeen_settings_config(app_dir)
+    result["revision"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if supported["logging"]:
+        logging = config.get("logging", {})
+        if not isinstance(logging, dict):
+            raise ValueError("Некорректная секция logging в xkeen.json")
+        mode, level, size = logging.get("mode"), logging.get("level"), logging.get("max_kb")
+        result["logging"] = {"mode": mode if mode in ("syslog", "file", "off") else "syslog",
+                             "level": level if level in ("notice", "warn", "err") else "notice",
+                             "maxKb": size if type(size) is int and 1 <= size <= 10240 else 1024}
+        try:
+            result["log"] = read_xkeen_service_log(app_dir, config)
+        except (OSError, ValueError) as error:
+            result.update({"log": "", "logError": str(error)})
+    if supported["backups"]:
+        backups = config.get("backups", {})
+        if not isinstance(backups, dict):
+            raise ValueError("Некорректная секция backups в xkeen.json")
+        count = backups.get("max_count")
+        result["maxCount"] = count if type(count) is int and count >= 0 else 0
+    return result
+
+
+def save_xkeen_settings(app_dir, payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Некорректные настройки XKeen")
+    supported = xkeen_settings_capabilities(get_xkeen_version_info(app_dir))
+    path, text, _, _ = xkeen_settings_config(app_dir)
+    if payload.get("revision") != hashlib.sha256(text.encode("utf-8")).hexdigest():
+        raise ValueError("xkeen.json изменился. Обновите настройки и повторите сохранение")
+    if set(payload) == {"revision", "logging"} and supported["logging"]:
+        logging = payload["logging"]
+        if (not isinstance(logging, dict) or set(logging) != {"mode", "level", "maxKb"}
+                or logging["mode"] not in ("syslog", "file", "off")
+                or logging["level"] not in ("notice", "warn", "err")
+                or type(logging["maxKb"]) is not int or not 1 <= logging["maxKb"] <= 10240):
+            raise ValueError("Некорректные параметры журнала XKeen")
+        for key, value in (("mode", logging["mode"]), ("level", logging["level"]), ("max_kb", logging["maxKb"])):
+            text = edit_xkeen_json_setting(text, ("xkeen", "logging", key), value)
+    elif set(payload) == {"revision", "maxCount"} and supported["backups"]:
+        count = payload["maxCount"]
+        if type(count) is not int or not 0 <= count <= 10000:
+            raise ValueError("Число резервных копий должно быть целым от 0 до 10000")
+        text = edit_xkeen_json_setting(text, ("xkeen", "backups", "max_count"), count)
+    else:
+        raise ValueError("Эти настройки не поддерживаются установленной сборкой XKeen")
+    if validate_xkeen_json(text)[0]:
+        raise ValueError("Некорректный xkeen.json после изменения")
+    if path.is_symlink():
+        raise ValueError("Небезопасный путь xkeen.json")
+    # Do not restart XKeen or rotate anything now: its own backup code handles
+    # retention only after successfully publishing a new backup.
+    write_text_atomic(path, text, mode=0o600)
+    return get_xkeen_settings(app_dir)
 
 
 def read_mihomo_binary_version(app_dir):
@@ -3695,6 +3893,133 @@ def run_all_component_updates(app_dir, updates):
             run_mihomo_component_update(app_dir, item["target"])
 
 
+XKEEN_BACKUP_NAME = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:-\d{2})?_xkeen_v(\d+(?:\.\d+){1,3})(?:[_-][A-Za-z0-9.-]+)?")
+
+
+def xkeen_backup_candidates(app_dir):
+    _, _, config, _ = xkeen_settings_config(app_dir)
+    custom = config.get("backups_dir") or ""
+    if custom:
+        if not isinstance(custom, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", custom) or any(
+                part in (".", "..") for part in custom.split("/")):
+            raise ValueError("Не удалось подтвердить каталог резервных копий XKeen")
+        directory = Path(custom if custom.startswith("/") else "/opt/" + custom)
+        binary = Path(find_xkeen_binary(app_dir)).resolve()
+        # Old builds ignore backups_dir. Do not assume they will use it.
+        common = binary.parent / ".xkeen/01_info/01_info_common.sh"
+        if not common.is_file() or "backups_dir_settings()" not in common.read_text(encoding="utf-8", errors="replace"):
+            raise ValueError("Текущая сборка не подтверждает пользовательский каталог резервных копий")
+        if (len(directory.parts) < 3 or str(directory) in {"/opt/bin", "/opt/sbin", "/opt/etc", "/opt/lib", "/opt/var", "/opt/tmp", "/opt/share", "/opt/root", "/opt/home", "/opt/usr", "/opt/libexec", "/opt/include", "/opt/mnt"}
+                or directory == binary.parent or binary.parent / ".xkeen" in directory.parents):
+            raise ValueError("Небезопасный каталог резервных копий XKeen")
+    else:
+        directory = Path("/opt/backups")
+    if directory.is_symlink():
+        raise ValueError("Каталог резервных копий XKeen является ссылкой")
+    # Match native -kbr's selection, including unexpected directory names;
+    # those must block automatic restoration rather than be filtered out.
+    try:
+        names = sorted(item.name for item in directory.iterdir() if "xkeen" in item.name and item.is_dir())
+    except FileNotFoundError:
+        names = []
+    return directory, names
+
+
+def xkeen_backup_identity(directory, name):
+    match = XKEEN_BACKUP_NAME.fullmatch(name)
+    if not match:
+        raise ValueError("Непроверенное имя резервной копии XKeen")
+    backup = directory / name
+    modules = backup / "_xkeen"
+    for path in (backup, modules, modules / "01_info"):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("Неполная или небезопасная резервная копия XKeen")
+    metadata = modules / "01_info/01_info_variable.sh"
+    for path in (backup / "xkeen", modules / "import.sh", metadata):
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError("Неполная резервная копия XKeen")
+    if metadata.stat().st_size > 64 * 1024:
+        raise ValueError("Некорректные сведения о резервной копии XKeen")
+    text = metadata.read_text(encoding="utf-8", errors="replace")
+    def assignment(key):
+        result = re.search(rf"^{key}=[\"']([^\"']*)[\"']\s*$", text, re.MULTILINE)
+        return result.group(1) if result else ""
+    version = assignment("xkeen_current_version")
+    if component_version_key(version) != component_version_key(match.group(1)):
+        raise ValueError("Версия в резервной копии XKeen не совпадает с именем")
+    return {"version": version, "channel": assignment("xkeen_build"),
+            "buildTimestamp": normalize_xkeen_build_timestamp(assignment("build_timestamp"))}
+
+
+def verify_xkeen_identity(expected, actual, check_channel=True):
+    stamp = normalize_xkeen_build_timestamp(expected.get("buildTimestamp"))
+    channel = normalize_xkeen_channel(expected.get("channel"))
+    if (not component_version_key(expected.get("version")) or
+            component_version_key(expected.get("version")) != component_version_key(actual.get("version")) or
+            (stamp and stamp != normalize_xkeen_build_timestamp(actual.get("buildTimestamp"))) or
+            (check_channel and channel and channel != normalize_xkeen_channel(actual.get("channel")))):
+        raise RuntimeError("Версия, канал или дата сборки восстановленного XKeen не совпадают с резервной копией")
+
+
+def restore_xkeen_checked(app_dir, binary, directory, name, was_running, previous=None, channel_changed=False):
+    actual_directory, names = xkeen_backup_candidates(app_dir)
+    if (actual_directory != directory or not names or names[-1] != name
+            or any(not XKEEN_BACKUP_NAME.fullmatch(item) for item in names)):
+        raise RuntimeError("Последняя копия XKeen не совпадает с копией текущей операции")
+    identity = xkeen_backup_identity(directory, name)
+    if previous is not None:
+        verify_xkeen_identity(previous, identity, check_channel=not channel_changed)
+    for script in (directory / name / "xkeen", directory / name / "_xkeen/import.sh"):
+        require_component_command(["sh", "-n", str(script)], "Некорректный скрипт резервной копии XKeen", timeout=15)
+    if xkeen_backup_candidates(app_dir) != (actual_directory, names):
+        raise RuntimeError("Список резервных копий изменился во время проверки")
+    code, output = run_component_command([binary, "-kbr"], input_text="1\n", timeout=180)
+    if code:
+        raise RuntimeError("Команда восстановления XKeen завершилась ошибкой")
+    restored = re.search(r"успешно восстановлен\s+из:\s*([^\s]+)", strip_ansi(output), re.I)
+    if restored and restored.group(1) != name:
+        raise RuntimeError("XKeen восстановил другую резервную копию")
+    verify_xkeen_identity(identity, get_xkeen_version_info(app_dir))
+    if was_running:
+        require_component_command([binary, "-start"], "Не удалось запустить восстановленный XKeen", timeout=180)
+        if get_xkeen_service_status(app_dir).get("state") != "ok":
+            raise RuntimeError("Восстановленный XKeen не запустился")
+
+
+def cached_xkeen_update_target(app_dir, channel):
+    repo = get_env(app_dir).get("MIHUI_XKEEN_GITHUB_REPO", DEFAULT_XKEEN_GITHUB_REPO)
+    with component_release_cache_lock:
+        if (component_release_cache.get("repositories", {}).get("xkeen") != repo or
+                time.time() - component_release_cache.get("checkedAt", 0) > COMPONENT_RELEASE_CACHE_TTL):
+            return {}
+        release = (component_release_cache.get("catalog") or {}).get("xkeen", {})
+        if channel == "beta" and not release.get("betaError"):
+            return {"version": release.get("betaVersion"), "buildTimestamp": release.get("betaBuildTimestamp")}
+        if channel == "stable" and not release.get("error"):
+            return {"version": release.get("latest")}
+    return {}
+
+
+def verify_xkeen_update_version(previous, actual, channel, expected, switching=False):
+    version = component_version_key(actual.get("version"))
+    if not version:
+        raise RuntimeError("Не удалось проверить версию XKeen")
+    if channel and normalize_xkeen_channel(actual.get("channel")) != channel:
+        raise RuntimeError("XKeen не переключился на выбранный канал" if switching else "Канал XKeen неожиданно изменился")
+    minimum = component_version_key(expected.get("version"))
+    if not switching:
+        minimum = max(minimum, component_version_key(previous.get("version")))
+    if version < minimum:
+        raise RuntimeError("Установлена более старая версия XKeen, чем ожидалось")
+    if channel == "beta":
+        stamp = normalize_xkeen_build_timestamp(actual.get("buildTimestamp"))
+        minimum_stamp = normalize_xkeen_build_timestamp(expected.get("buildTimestamp"))
+        if not switching:
+            minimum_stamp = max(minimum_stamp, normalize_xkeen_build_timestamp(previous.get("buildTimestamp")))
+        if minimum_stamp and stamp < minimum_stamp:
+            raise RuntimeError("Не установлена ожидаемая сборка XKeen Beta (дата сборки не совпадает)")
+
+
 def run_xkeen_component_action(app_dir, action, target=""):
     binary = find_xkeen_binary(app_dir)
     if not binary:
@@ -3703,18 +4028,28 @@ def run_xkeen_component_action(app_dir, action, target=""):
 
     if action == "rollback":
         update_component_action_state(phase="rollback", message="Восстанавливаем последнюю копию XKeen")
-        require_component_command([binary, "-kbr"], "Не удалось восстановить XKeen", input_text="1\n")
-        if was_running:
-            run_component_command([binary, "-start"], timeout=180)
-        if not get_xkeen_version_info(app_dir).get("version"):
-            raise RuntimeError("Не удалось проверить XKeen после восстановления")
+        directory, names = xkeen_backup_candidates(app_dir)
+        if not names:
+            raise RuntimeError("Проверенная резервная копия XKeen не найдена")
+        restore_xkeen_checked(app_dir, binary, directory, names[-1], was_running)
         return
 
-    current_channel = normalize_xkeen_channel(get_xkeen_version_info(app_dir).get("channel"))
+    previous = get_xkeen_version_info(app_dir)
+    if not component_version_key(previous.get("version")):
+        raise RuntimeError("Не удалось определить текущую версию XKeen; безопасное обновление отменено")
+    current_channel = normalize_xkeen_channel(previous.get("channel"))
     if action == "channel" and target == current_channel:
         raise RuntimeError("Выбранный канал XKeen уже активен")
 
     output = ""
+    # Keep the before-update directory and names. Never restore a copy just
+    # because the command printed a generic success message.
+    try:
+        backup_directory, previous_backups = xkeen_backup_candidates(app_dir)
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Не удалось проверить каталог резервных копий XKeen: {error}") from error
+    expected_channel = target if action == "channel" else current_channel
+    expected = cached_xkeen_update_target(app_dir, expected_channel)
     try:
         if action == "channel":
             channel_label = "Stable" if target == "stable" else "Beta"
@@ -3739,29 +4074,37 @@ def run_xkeen_component_action(app_dir, action, target=""):
             raise RuntimeError(detail[-1] if detail else "Не удалось обновить XKeen")
         update_component_action_state(phase="verify", message="Проверяем XKeen")
         version_info = get_xkeen_version_info(app_dir)
-        if not version_info.get("version"):
-            raise RuntimeError("Не удалось проверить версию XKeen")
-        if action == "channel" and normalize_xkeen_channel(version_info.get("channel")) != target:
-            raise RuntimeError("XKeen не переключился на выбранный канал")
+        verify_xkeen_update_version(previous, version_info, expected_channel, expected, action == "channel")
         if was_running and get_xkeen_service_status(app_dir).get("state") != "ok":
             raise RuntimeError("XKeen не запустился после обновления")
+        if "Резервная копия XKeen создана:" not in output:
+            append_component_action_output("Создание новой резервной копии не подтверждено выводом XKeen; не используйте откат без проверки копии")
     except Exception as error:
-        if isinstance(error, subprocess.TimeoutExpired) and error.output:
-            output = strip_ansi(error.output.decode("utf-8", "replace"))
+        if isinstance(error, subprocess.TimeoutExpired):
+            # A native shell child may still be running after a subprocess
+            # timeout. Do not race its filesystem changes with -kbr/-channel.
+            raise RuntimeError("Операция XKeen превысила время ожидания; состояние неизвестно. "
+                               "Автоматический откат не запущен до проверки завершения обновления") from error
         # -kbr restores the latest copy, which may be unrelated to this update.
-        if "Резервная копия XKeen создана:" in output:
+        names = re.findall(r"Резервная копия XKeen создана:\s*([^\s]+)", output)
+        rollback_error = ""
+        if names:
             update_component_action_state(phase="rollback", message="Обновление не удалось, восстанавливаем XKeen")
-            rollback_code, _ = run_component_command([binary, "-kbr"], input_text="1\n", timeout=180)
-            if was_running:
-                run_component_command([binary, "-start"], timeout=180)
-            if rollback_code != 0:
-                raise RuntimeError(f"{error}; автоматическое восстановление XKeen не удалось") from error
+            try:
+                if (backup_directory is None or len(names) != 1 or names[0] in previous_backups):
+                    raise RuntimeError("Нельзя однозначно определить новую резервную копию")
+                restore_xkeen_checked(app_dir, binary, backup_directory, names[0], was_running,
+                                      previous=previous, channel_changed=action == "channel")
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as failure:
+                rollback_error = f"; безопасный автоматический откат не подтверждён: {failure}"
         # -uk takes its copy after -channel has already changed the channel.
         if (action == "channel" and current_channel
                 and normalize_xkeen_channel(get_xkeen_version_info(app_dir).get("channel")) == target):
-            run_component_command([binary, "-channel"], input_text="1\n", timeout=180)
+            require_component_command([binary, "-channel"], "Не удалось вернуть прежний канал XKeen", input_text="1\n", timeout=180)
             if normalize_xkeen_channel(get_xkeen_version_info(app_dir).get("channel")) != current_channel:
                 raise RuntimeError(f"{error}; не удалось вернуть прежний канал XKeen") from error
+        if rollback_error:
+            raise RuntimeError(f"{error}{rollback_error}") from error
         raise
 
 
@@ -3794,9 +4137,11 @@ def run_xkeen_maintenance_action(app_dir, action):
         raise RuntimeError("XKeen не работает после операции")
 
 
-def wait_for_mihomo_service(app_dir, attempts=10):
+def wait_for_mihomo_service(app_dir, attempts=10, expected_version=None):
     for attempt in range(attempts):
-        if get_mihomo_service_status(app_dir).get("state") == "ok":
+        service = get_mihomo_service_status(app_dir)
+        if service.get("state") == "ok" and (not expected_version or
+                component_version_key(service.get("detail")) == component_version_key(expected_version)):
             return True
         if attempt + 1 < attempts:
             time.sleep(1)
@@ -3829,16 +4174,23 @@ def run_mihomo_maintenance_action(app_dir, action):
     raise RuntimeError("Неподдерживаемая операция Mihomo")
 
 
-def restore_mihomo_binary(app_dir, xkeen_binary, binary_path, backup_path, was_running):
+def restore_mihomo_binary(app_dir, xkeen_binary, binary_path, backup_path, was_running, previous_version=None):
     update_component_action_state(phase="rollback", message="Восстанавливаем предыдущую версию Mihomo")
-    run_component_command([xkeen_binary, "-stop"], timeout=180)
+    require_component_command([xkeen_binary, "-stop"], "Не удалось остановить ядро перед откатом", timeout=180)
     replacement = Path(f"{binary_path}.mihui-restore")
-    shutil.copy2(backup_path, replacement)
-    os.replace(replacement, binary_path)
+    try:
+        shutil.copy2(backup_path, replacement)
+        if not filecmp.cmp(backup_path, replacement, shallow=False):
+            raise RuntimeError("Копия прежнего ядра повреждена")
+        with replacement.open("rb+") as stream:
+            os.fsync(stream.fileno())
+        os.replace(replacement, binary_path)
+    finally:
+        replacement.unlink(missing_ok=True)
     if was_running:
         require_component_command([xkeen_binary, "-start"], "Не удалось запустить прежнее ядро", timeout=180)
-        if not wait_for_mihomo_service(app_dir):
-            raise RuntimeError("Прежнее ядро не отвечает после восстановления")
+        if not wait_for_mihomo_service(app_dir, expected_version=previous_version):
+            raise RuntimeError("Прежнее ядро не отвечает или его версия не совпадает после восстановления")
 
 
 def download_prizrak_binary(binary_path, target, directory, app_dir=None):
@@ -3878,6 +4230,12 @@ def download_prizrak_binary(binary_path, target, directory, app_dir=None):
     if returncode:
         detail = strip_ansi(output).strip().splitlines()
         raise RuntimeError(detail[-1] if detail else "Не удалось скачать Prizrak-Core")
+    expected_size = asset.get("size")
+    actual_size = archive.stat().st_size
+    if not 0 < actual_size <= 64 * 1024 * 1024:
+        raise RuntimeError("Некорректный размер архива Prizrak-Core")
+    if type(expected_size) is int and expected_size > 0 and actual_size != expected_size:
+        raise RuntimeError("Размер загруженного архива Prizrak-Core не совпадает с GitHub")
     digest = str(asset.get("digest") or "")
     if digest.startswith("sha256:"):
         checksum = hashlib.sha256()
@@ -3973,7 +4331,7 @@ def run_mihomo_component_update(app_dir, target, core=None):
     except Exception as error:
         if binary_changed:
             try:
-                restore_mihomo_binary(app_dir, xkeen_binary, binary_path, backup_path, was_running)
+                restore_mihomo_binary(app_dir, xkeen_binary, binary_path, backup_path, was_running, mihomo.get("version"))
             except Exception as rollback_error:
                 keep_backup = True
                 raise RuntimeError(f"{error}; не удалось восстановить прежнее ядро: {rollback_error}. "

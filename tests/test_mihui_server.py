@@ -1617,7 +1617,7 @@ class ProviderAdapterTests(unittest.TestCase):
         with mock.patch.object(mihui_server, "find_xkeen_binary", return_value="xkeen"), \
                 mock.patch.object(mihui_server, "get_xkeen_service_status", return_value={"state": "ok"}), \
                 mock.patch.object(mihui_server, "get_xkeen_version_info", side_effect=[
-                    {"channel": "Beta"}, {"channel": "Stable"}, {"channel": "Beta"}
+                    {"version": "2.1", "channel": "Beta"}, {"version": "2.1", "channel": "Stable"}, {"version": "2.1", "channel": "Beta"}
                 ]), mock.patch.object(mihui_server, "run_component_command", side_effect=[
                     (0, "ok"), (1, "Ошибка при создании резервной копии XKeen"), (0, "ok")
                 ]) as run:
@@ -1694,7 +1694,9 @@ class ProviderAdapterTests(unittest.TestCase):
         )
 
     def test_xkeen_update_rolls_back_when_health_check_fails(self):
-        service_states = [{"state": "ok"}, {"state": "error"}]
+        service_states = [{"state": "ok"}, {"state": "error"}, {"state": "ok"}]
+        backup_name = "2026-12-13_17-20_xkeen_v2.1"
+        backup_dir = Path("backups")
         with mock.patch.object(
             mihui_server, "find_xkeen_binary", return_value="/opt/bin/xkeen"
         ), mock.patch.object(
@@ -1703,9 +1705,13 @@ class ProviderAdapterTests(unittest.TestCase):
             mihui_server,
             "get_xkeen_version_info",
             return_value={"installed": True, "version": "2.1", "channel": "Stable"},
+        ), mock.patch.object(mihui_server, "xkeen_backup_candidates", side_effect=[
+            (backup_dir, []), (backup_dir, [backup_name]), (backup_dir, [backup_name])
+        ]), mock.patch.object(mihui_server, "xkeen_backup_identity", return_value={"version": "2.1", "channel": "Stable"}), mock.patch.object(
+            mihui_server, "cached_xkeen_update_target", return_value={}
         ), mock.patch.object(
             mihui_server, "run_component_command", side_effect=[
-                (0, "Резервная копия XKeen создана: 2026-12-13_17-20_xkeen_v2.1"), (0, "ok"), (0, "ok")
+                (0, "Резервная копия XKeen создана: 2026-12-13_17-20_xkeen_v2.1"), (0, ""), (0, ""), (0, "ok"), (0, "ok")
             ]
         ) as run:
             with self.assertRaisesRegex(RuntimeError, "не запустился"):
@@ -1715,8 +1721,10 @@ class ProviderAdapterTests(unittest.TestCase):
             run.call_args_list,
             [
                 mock.call(["/opt/bin/xkeen", "-uk", "auto"], input_text="1\n", timeout=600),
+                mock.call(["sh", "-n", str(backup_dir / backup_name / "xkeen")], input_text=None, timeout=15),
+                mock.call(["sh", "-n", str(backup_dir / backup_name / "_xkeen/import.sh")], input_text=None, timeout=15),
                 mock.call(["/opt/bin/xkeen", "-kbr"], input_text="1\n", timeout=180),
-                mock.call(["/opt/bin/xkeen", "-start"], timeout=180),
+                mock.call(["/opt/bin/xkeen", "-start"], input_text=None, timeout=180),
             ],
         )
 

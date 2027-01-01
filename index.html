@@ -578,6 +578,28 @@
           </form>
         </section>
 
+        <details class="panel system-commands" id="xkeenJournalPanel">
+          <summary>Журнал службы XKeen</summary>
+          <div class="settings-form">
+            <p id="xkeenJournalStatus" class="github-settings-note" role="status">Откройте для проверки поддержки.</p>
+            <form id="xkeenJournalForm" class="settings-form" hidden>
+              <label for="xkeenJournalMode">Режим</label>
+              <select id="xkeenJournalMode"><option value="syslog">Системный журнал</option><option value="file">Локальный файл</option><option value="off">Отключено</option></select>
+              <label for="xkeenJournalLevel">Уровень</label>
+              <select id="xkeenJournalLevel"><option value="notice">Все сообщения</option><option value="warn">Предупреждения и ошибки</option><option value="err">Только ошибки</option></select>
+              <label for="xkeenJournalSize">Максимальный размер файла (КБ)</label>
+              <input id="xkeenJournalSize" type="number" min="1" max="10240" step="1" required />
+              <p class="github-settings-note">Локальная запись увеличивает нагрузку на накопитель. Системный журнал доступен в интерфейсе роутера. Настройки не требуют перезапуска.</p>
+              <div class="panel-actions">
+                <button class="button primary compact" type="submit">Сохранить</button>
+                <button class="button compact" id="xkeenJournalDownload" type="button" disabled>Скачать последние записи</button>
+              </div>
+              <pre class="xkeen-service-log" id="xkeenJournalOutput" tabindex="0"></pre>
+            </form>
+            <div class="panel-actions"><button id="xkeenJournalRefresh" class="button compact" type="button">Обновить</button></div>
+          </div>
+        </details>
+
         <section class="panel settings-panel" aria-labelledby="githubSettingsTitle">
           <div class="panel-head">
             <h2 id="githubSettingsTitle">Обновления GitHub</h2>
@@ -1507,6 +1529,13 @@
                     <button id="reinstallXkeenButton" class="button compact" type="button">Переустановить XKeen</button>
                     <button class="button compact" type="button" data-component-rollback="xkeen">Откатить копию</button>
                   </div>
+                  <p id="xkeenBackupStatus" class="github-settings-note" role="status">Проверка поддержки ротации…</p>
+                  <form id="xkeenBackupForm" class="settings-form" hidden>
+                    <label for="xkeenBackupCount">Число копий каждого типа (0 — без ограничений)</label>
+                    <input id="xkeenBackupCount" type="number" min="0" max="10000" step="1" required />
+                    <p class="github-settings-note">XKeen удалит лишние старые копии своего компонента, конфигураций Mihomo и Xray отдельно, только после создания новой копии.</p>
+                    <div class="panel-actions"><button type="submit" class="button compact">Сохранить лимит</button></div>
+                  </form>
                 </div>
               </div>
             </article>

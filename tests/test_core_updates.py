@@ -290,6 +290,7 @@ class CoreUpdateTests(unittest.TestCase):
                 payload = gzip.compress(b"new-binary")
                 name = f"prizrak-core-linux-{architecture}-v1.19.32-r1.gz"
                 release = json.dumps({"assets": [{"name": name,
+                    "size": len(payload),
                     "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}]}).encode()
 
                 def download(command, **kwargs):
@@ -302,6 +303,10 @@ class CoreUpdateTests(unittest.TestCase):
                         mock.patch.object(mihui_server.os, "uname", return_value=SimpleNamespace(machine="armv7l"), create=True):
                     candidate = mihui_server.download_prizrak_binary(binary, "v1.19.32-r1", folder)
                     self.assertEqual(candidate.read_bytes(), b"new-binary")
+                    wrong_size = json.dumps({"assets": [{"name": name, "size": len(payload) + 1}]}).encode()
+                    with mock.patch.object(mihui_server, "fetch_component_metadata", return_value=wrong_size):
+                        with self.assertRaisesRegex(RuntimeError, "Размер загруженного архива"):
+                            mihui_server.download_prizrak_binary(binary, "v1.19.32-r1", folder)
                     bad = json.dumps({"assets": [{"name": name, "digest": "sha256:" + "0" * 64}]}).encode()
                     with mock.patch.object(mihui_server, "fetch_component_metadata", return_value=bad):
                         with self.assertRaisesRegex(RuntimeError, "Контрольная сумма"):
