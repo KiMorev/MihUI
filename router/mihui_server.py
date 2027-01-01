@@ -445,6 +445,10 @@ resource_smart_support_cache = {}
 resource_smart_support_lock = threading.Lock()
 resource_monitor_lock = threading.Lock()
 group_replace_lock = threading.Lock()
+group_selection_lock = threading.Lock()
+# Short-lived undo and rejected choices. Never write node names to flash here.
+group_replacements = {}
+GROUP_RETRY_SECONDS = 600
 resource_monitor_state_lock = threading.Lock()
 resource_monitor_log_prune_lock = threading.Lock()
 resource_monitor_log_pruned_at = {}
@@ -1086,7 +1090,11 @@ class MihuiHandler(SimpleHTTPRequestHandler):
             self.send_json(HTTPStatus.CONFLICT, {"ok": False, "message": "Смена сервера уже выполняется"})
             return
         try:
-            result = replace_runtime_group(self.app_dir, group)
+            options = {key: payload[key] for key in ("fixed", "undo", "expected") if key in payload}
+            if any(not isinstance(value, str) for value in options.values()):
+                self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Некорректные параметры смены сервера"})
+                return
+            result = replace_runtime_group(self.app_dir, group, **options)
         finally:
             group_replace_lock.release()
         status = HTTPStatus.OK if result["ok"] else (
@@ -6163,7 +6171,7 @@ def load_proxy_groups(app_dir):
     return proxies
 
 
-def reset_smart_proxy_group(app_dir, group):
+def reset_smart_proxy_group(app_dir, group, expected_fixed=None):
     path = f"/proxies/{urllib.parse.quote(group, safe='')}"
     try:
         current = mihomo_api_request(app_dir, path)
@@ -6173,6 +6181,8 @@ def reset_smart_proxy_group(app_dir, group):
         return {"ok": False, "message": "Автовыбор поддерживается только в группе Smart"}
     if not isinstance(current.get("fixed"), str):
         return {"ok": False, "message": "Ядро не сообщает состояние фиксации Smart"}
+    if expected_fixed is not None and current["fixed"] != expected_fixed:
+        return {"ok": False, "message": "Закрепление изменилось. Обновите список групп"}
     # DELETE also clears a cached choice whose node is currently absent.
     try:
         mihomo_api_request(app_dir, path, method="DELETE")
@@ -6185,6 +6195,12 @@ def reset_smart_proxy_group(app_dir, group):
 
 
 def select_proxy_group(app_dir, group, name, expected_snapshot=None):
+    # Serialize the final read, write and confirmation across both UI modes.
+    with group_selection_lock:
+        return apply_proxy_group_selection(app_dir, group, name, expected_snapshot)
+
+
+def apply_proxy_group_selection(app_dir, group, name, expected_snapshot):
     encoded_group = urllib.parse.quote(group, safe="")
     path = f"/proxies/{encoded_group}"
     try:
@@ -6223,7 +6239,9 @@ def select_proxy_group(app_dir, group, name, expected_snapshot=None):
         return {"ok": False, "uncertain": True, "message": str(error)}
 
     confirmed_name = str(confirmed.get("now") or "") if isinstance(confirmed, dict) else ""
-    if confirmed_name != name:
+    if confirmed_name != name or (expected_snapshot is not None and (
+        str(confirmed.get("type") or "").casefold() != group_type or confirmed.get("all") != expected_snapshot["all"]
+    )):
         return {"ok": False, "uncertain": True, "message": "Mihomo не подтвердил выбор ноды"}
     return {"ok": True, "changed": True, "group": group, "now": confirmed_name}
 
@@ -6268,6 +6286,12 @@ def get_runtime_groups(app_dir):
         proxies = load_proxy_groups(app_dir)
         groups = [item for item in normalize_current_group_selections(proxies)
                   if item["type"].casefold() in {"smart", "selector", "select"}]
+        for group in groups:
+            if group["type"].casefold() == "smart":
+                group["canReplace"] = "fixed" in group and len({name for name in group["all"] if simple_server_candidate(name, proxies)}) > 1
+            else:
+                group["canReplace"] = bool(group["now"]) and any(
+                    name != group["now"] and simple_server_candidate(name, proxies) for name in group["all"])
         return {"ok": True, "groups": groups}
     except Exception:
         return {"ok": False, "groups": [], "message": "Не удалось загрузить группы. Проверьте подключение и попробуйте снова"}
@@ -6301,38 +6325,55 @@ def smart_group_routes(group, proxies, connections):
         if not position or not isinstance(connection.get("id"), str):
             continue
         node = chains[position - 1]
-        if node not in proxies[group].get("all", []):
+        if node not in proxies[group].get("all", []) or not simple_server_candidate(node, proxies):
             continue
         target = str(metadata.get("smartTarget") or "")
         destination = str(metadata.get("wildcardTarget") or metadata.get("host") or metadata.get("destinationIP") or "")
         if not target or not destination or not connection["id"]:
             continue
-        routes.setdefault((destination, target, node), connection["id"])
+        routes.setdefault((destination, target, node, metadata.get("network")), connection["id"])
     return routes
 
 
-def replace_smart_group(app_dir, group, proxies):
+def replace_smart_group(app_dir, group, proxies, fixed=None):
     current = proxies[group]
     if not isinstance(current.get("fixed"), str):
         return {"ok": False, "message": "В этой группе смена сервера пока недоступна"}
     routes = smart_group_routes(group, proxies, load_group_connections(app_dir))
     if not routes:
         return {"ok": False, "message": "Нет активных подключений. Откройте сервис и повторите смену сервера"}
+    if fixed is not None and fixed != current["fixed"]:
+        return {"ok": False, "message": "Закрепление изменилось. Проверьте группу ещё раз"}
+    if len({name for name in current.get("all", []) if simple_server_candidate(name, proxies)}) < 2:
+        return {"ok": False, "message": "В группе нет другого сервера для замены"}
     if current["fixed"]:
-        reset = reset_smart_proxy_group(app_dir, group)
+        if fixed != current["fixed"]:
+            return {"ok": False, "message": "Для смены сервера подтвердите снятие закрепления"}
+        reset = reset_smart_proxy_group(app_dir, group, expected_fixed=fixed)
         if not reset["ok"]:
             return {"ok": False, "uncertain": bool(reset.get("uncertain")), "unavailable": bool(reset.get("unavailable")),
                     "message": "Не удалось подготовить смену сервера. Попробуйте снова"}
+    result = request_smart_routes(app_dir, group, routes)
+    if fixed:
+        result["pinCleared"] = True
+        result["message"] = "Закрепление снято. " + result["message"]
+    return result
+
+
+def request_smart_routes(app_dir, group, routes):
     accepted = 0
+    remaining = None
     for route in routes:
         try:
             live_proxies = load_proxy_groups(app_dir)
             live_group = live_proxies.get(group)
             if not isinstance(live_group, dict) or str(live_group.get("type") or "").casefold() != "smart" or live_group.get("fixed") != "":
-                return {"ok": False, "uncertain": bool(accepted or current["fixed"]), "message": "Состояние группы изменилось. Попробуйте снова"}
-            live_routes = smart_group_routes(group, live_proxies, load_group_connections(app_dir))
+                return {"ok": False, "uncertain": bool(accepted), "message": "Состояние группы изменилось. Попробуйте снова"}
+            if remaining is None:
+                remaining = load_group_connections(app_dir)
+            live_routes = smart_group_routes(group, live_proxies, remaining)
         except Exception:
-            return {"ok": False, "uncertain": bool(accepted or current["fixed"]),
+            return {"ok": False, "uncertain": bool(accepted),
                     "message": "Не удалось подтвердить состояние группы. Попробуйте снова"}
         connection_id = live_routes.get(route)
         if not connection_id:
@@ -6349,52 +6390,155 @@ def replace_smart_group(app_dir, group, proxies):
     if not accepted:
         return {"ok": False, "message": "Подключения уже завершились. Откройте сервис и повторите смену сервера"}
     return {"ok": True, "group": group, "changed": False, "requestAccepted": True, "routeCount": accepted,
-            "message": "Готово. Попробуйте открыть сервис снова"}
+            "message": "Запрос передан. Откройте сервис снова, чтобы ядро подобрало маршрут"}
 
 
-def replace_selector_group(app_dir, group, current, proxies):
+def simple_server_candidate(name, proxies):
+    if not isinstance(name, str) or not name or name.upper() in RESOURCE_MONITOR_BUILTINS:
+        return False
+    proxy = proxies.get(name, {})
+    if not isinstance(proxy, dict) or "all" in proxy:
+        return False
+    kind = str(proxy.get("type") or "").strip().casefold()
+    return kind not in RESOURCE_MONITOR_GROUP_TYPES and kind.replace("-", "") not in {
+        "direct", "reject", "rejectdrop", "pass", "compatible", "dns",
+    }
+
+
+def selector_endpoints(group, current, service):
+    if service:
+        return RESOURCE_MONITOR_SERVICES[service]["endpoints"]
+    if current.get("testUrl"):
+        return [{"url": current["testUrl"], "expected": current.get("expectedStatus") or "200-299"}]
+    alias = {"gpt": "ai", "chatgpt": "ai", "openai": "ai", "x": "twitter"}.get(group.casefold(), group.casefold())
+    if alias in RESOURCE_MONITOR_SERVICES:
+        endpoints = RESOURCE_MONITOR_SERVICES[alias]["endpoints"]
+        return endpoints[:1] if alias == "ai" and group.casefold() != "ai" else endpoints
+    return [{"url": "https://www.gstatic.com/generate_204", "expected": "200-299"}]
+
+
+def test_selector_node(app_dir, name, endpoints):
+    delays = [resource_monitor_delay(app_dir, name, endpoint, 5000) for endpoint in endpoints]
+    return max(delays) if delays and all(0 < delay < 65535 for delay in delays) else None
+
+
+def replace_selector_group(app_dir, group, current, proxies, undo=None):
+    options = current.get("all")
+    if not isinstance(options, list) or len(options) < 2 or not current.get("now"):
+        return {"ok": False, "message": "В группе нет другого сервера для замены"}
+    snapshot = {"type": current["type"], "now": current["now"], "all": list(options)}
     settings = load_resource_monitor_settings(app_dir)
-    managed = [service for service, item in settings["services"].items()
+    managed = [key for key, item in settings["services"].items()
                if settings["enabled"] and item["group"] == group and resource_monitor_mode(item) == "mihui"]
-    if managed:
+    service = managed[0] if managed else None
+    key = (str(app_dir), group)
+    now = time.monotonic()
+    for expired in [k for k, v in group_replacements.items() if v["expires"] <= now]:
+        del group_replacements[expired]
+    record = group_replacements.get(key, {})
+    policy = settings["services"][service] if service else None
+    if record.get("snapshot") != snapshot or record.get("service") != service or record.get("policy") != policy:
+        record = {}
+        group_replacements.pop(key, None)
+    recent = {node: until for node, until in record.get("recent", {}).items() if until > now}
+    endpoints = selector_endpoints(group, current, service)
+    if undo is not None:
+        if not undo or undo != record.get("token"):
+            return {"ok": False, "message": "Возврат недоступен. Выбор изменился или прошло 10 минут"}
+        previous = record["previous"]
+        if previous not in options or not simple_server_candidate(previous, proxies):
+            return {"ok": False, "message": "Предыдущий сервер недоступен"}
+        with resource_monitor_lock:
+            if load_resource_monitor_settings(app_dir) != settings:
+                return {"ok": False, "message": "Настройки изменились. Обновите список групп"}
+            if service:
+                runtime = load_resource_monitor_runtime(app_dir)
+                item = runtime["services"][service]
+                if item["lastSwitch"] != record["switch"]:
+                    return {"ok": False, "message": "Мониторинг уже изменил выбор сервера"}
+            result = select_proxy_group(app_dir, group, previous, expected_snapshot=snapshot)
+            if result["ok"] and result["changed"] and service:
+                item["quarantine"].pop(previous, None)
+                item.update(currentNode=previous, state="idle", delay=None, checkedAt=None,
+                            consecutiveFailures=0, consecutiveSlowChecks=0, reserve=[], reserveCheckedAt=None,
+                            message="Возвращён предыдущий сервер", lastSwitch={
+                                "at": int(time.time()), "from": snapshot["now"], "to": previous, "reason": "Отмена смены сервера"})
+                try:
+                    save_resource_monitor_runtime(app_dir, runtime)
+                    append_resource_monitor_event(app_dir, service, "switch", item["message"], node=previous, previousNode=snapshot["now"])
+                except OSError:
+                    return {"ok": False, "uncertain": True, "message": "Проверьте состояние мониторинга"}
+    else:
+        result = choose_selector_server(app_dir, group, snapshot, proxies, service, endpoints, recent)
+    if not result["ok"] or not result.get("changed"):
+        if undo is not None:
+            return {"ok": False, "uncertain": bool(result.get("uncertain")), "message": "Не удалось вернуть предыдущий сервер. Проверьте группу"}
+        return result
+    group_replacements.pop(key, None)
+    previous = snapshot["now"]
+    if undo is None:
+        expires = time.monotonic() + GROUP_RETRY_SECONDS
+        recent[previous] = expires
+        record = {"snapshot": {**snapshot, "now": result["now"]}, "service": service, "expires": expires, "policy": policy,
+                  "recent": recent, "previous": previous, "switch": result.pop("monitorSwitch", None)}
+        if previous in options and simple_server_candidate(previous, proxies):
+            record["token"] = result["undo"] = uuid.uuid4().hex
+        group_replacements[key] = record
+    try:
+        if service and result["now"] not in proxies:
+            probe = probe_resource_node(app_dir, service, result["now"], 5000, load_resource_monitor_proxies(app_dir))
+            delay = probe["delay"] if probe["ok"] and 0 < probe["delay"] < 65535 else None
+        else:
+            delay = test_selector_node(app_dir, result["now"], endpoints)
+    except Exception:
+        delay = None
+    action = "Возвращён предыдущий сервер" if undo is not None else "Сервер сменён"
+    return {**result, "delay": delay, "checked": bool(delay),
+            "message": action + (f". Тест пройден, {delay} мс" if delay else ". Тест не пройден, проверьте сервис")}
+
+
+def choose_selector_server(app_dir, group, snapshot, proxies, service, endpoints, recent):
+    if service:
         if snapshot_resource_monitor_job()["running"]:
             return {"ok": False, "message": "Смена сервера временно занята проверкой. Попробуйте немного позже"}
-        service = managed[0]
         previous_switch = load_resource_monitor_runtime(app_dir)["services"][service].get("lastSwitch")
-        runtime = run_resource_monitor_cycle(app_dir, [service], force_switch=True, expected_group=group)
-        confirmed = load_proxy_groups(app_dir).get(group, {})
+        try:
+            runtime = run_resource_monitor_cycle(app_dir, [service], force_switch=True, expected_group=group,
+                                                 expected_snapshot=snapshot)
+            confirmed = load_proxy_groups(app_dir).get(group, {})
+        except ValueError:
+            raise
+        except Exception:
+            return {"ok": False, "uncertain": True, "message": "Проверьте состояние группы"}
         now = str(confirmed.get("now") or "")
-        if str(confirmed.get("type") or "").casefold() not in {"select", "selector"} or not now:
+        if str(confirmed.get("type") or "").casefold() not in {"select", "selector"} or not now or confirmed.get("all") != snapshot["all"]:
             return {"ok": False, "uncertain": True, "message": "Не удалось подтвердить смену сервера. Попробуйте снова"}
         last_switch = runtime["services"][service].get("lastSwitch")
-        if last_switch and last_switch != previous_switch and last_switch.get("to") == now:
-            return {"ok": True, "changed": True, "group": group, "now": now, "message": "Сервер сменён"}
-        if now != str(current.get("now") or ""):
+        if last_switch and last_switch != previous_switch and last_switch.get("to") == now and now != snapshot["now"]:
+            return {"ok": True, "changed": True, "group": group, "now": now, "monitorSwitch": last_switch}
+        if now != snapshot["now"]:
             return {"ok": False, "uncertain": True, "message": "Состояние сервера изменилось. Проверьте работу сервиса"}
         return {"ok": False, "message": "Подходящий сервер для замены не найден. Попробуйте позже"}
-    options = current.get("all")
-    if not isinstance(options, list) or len(options) < 2:
-        return {"ok": False, "message": "В группе нет другого сервера для замены"}
-    expected_snapshot = {"type": current.get("type"), "now": current.get("now"), "all": list(options)}
-    endpoint = {"url": current.get("testUrl") or "https://www.gstatic.com/generate_204", "expected": "200-299"}
-    names = list(dict.fromkeys(name for name in options if isinstance(name, str)
-                              and name != current.get("now") and name.upper() not in RESOURCE_MONITOR_BUILTINS
-                              and str(proxies.get(name, {}).get("type") or "").casefold().replace("-", "")
-                              not in {"direct", "reject", "rejectdrop", "pass", "compatible", "dns"}))
+    names = list(dict.fromkeys(name for name in snapshot["all"]
+                               if name != snapshot["now"] and simple_server_candidate(name, proxies)))
     candidates = []
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {name: executor.submit(resource_monitor_delay, app_dir, name, endpoint, 5000) for name in names}
-        for name, future in futures.items():
-            try:
-                delay = future.result()
-                if 0 < delay < 65535:
-                    candidates.append((delay, name))
-            except Exception:
-                pass
+        for retry in (False, True):
+            futures = {name: executor.submit(test_selector_node, app_dir, name, endpoints)
+                       for name in names if (name in recent) == retry}
+            for name, future in futures.items():
+                try:
+                    delay = future.result()
+                    if delay:
+                        candidates.append((delay, name))
+                except Exception:
+                    pass
+            if candidates:
+                break
     if not candidates:
         return {"ok": False, "message": "Подходящий сервер для замены не найден. Попробуйте позже"}
     _, selected = min(candidates)
-    result = select_proxy_group(app_dir, group, selected, expected_snapshot=expected_snapshot)
+    result = select_proxy_group(app_dir, group, selected, expected_snapshot=snapshot)
     if not result["ok"]:
         if result.get("drift"):
             return result
@@ -6402,18 +6546,22 @@ def replace_selector_group(app_dir, group, current, proxies):
                 "message": "Не удалось подтвердить смену сервера. Попробуйте снова"}
     if not result.get("changed"):
         return {"ok": False, "message": "Состояние группы изменилось. Обновите список и попробуйте снова"}
-    return {**result, "message": "Сервер сменён"}
+    return result
 
 
-def replace_runtime_group(app_dir, group):
+def replace_runtime_group(app_dir, group, fixed=None, undo=None, expected=None):
     try:
         proxies = load_proxy_groups(app_dir)
         current = proxies.get(group)
         kind = str(current.get("type") or "").casefold() if isinstance(current, dict) else ""
         if kind == "smart":
-            return replace_smart_group(app_dir, group, proxies)
+            if undo is not None or expected is not None:
+                return {"ok": False, "message": "Группа изменилась. Проверьте список"}
+            return replace_smart_group(app_dir, group, proxies, fixed)
         if kind in {"select", "selector"}:
-            return replace_selector_group(app_dir, group, current, proxies)
+            if fixed is not None or (expected is not None and current.get("now") != expected):
+                return {"ok": False, "message": "Выбор изменился. Проверьте группу ещё раз"}
+            return replace_selector_group(app_dir, group, current, proxies, undo)
         return {"ok": False, "message": "Группа недоступна для смены сервера. Обновите список групп"}
     except ValueError as error:
         return {"ok": False, "message": str(error)}
@@ -7250,8 +7398,7 @@ def is_resource_monitor_node_candidate(name, proxies):
         return True
     if not isinstance(proxy, dict):
         return False
-    proxy_type = str(proxy.get("type") or "").strip().casefold()
-    return proxy_type not in RESOURCE_MONITOR_GROUP_TYPES and proxy.get("alive") is not False
+    return simple_server_candidate(normalized_name, proxies) and proxy.get("alive") is not False
 
 
 def mark_resource_monitor_drift(app_dir, runtime, service, group_name, message):
@@ -7288,9 +7435,13 @@ def switch_resource_monitor_node(
     previous_delay=None,
     threshold=None,
     quarantine_current=True,
+    expected_snapshot=None,
 ):
-    selection = select_proxy_group(app_dir, group_name, selected)
-    if not selection["ok"]:
+    if expected_snapshot is None:
+        selection = select_proxy_group(app_dir, group_name, selected)
+    else:
+        selection = select_proxy_group(app_dir, group_name, selected, expected_snapshot=expected_snapshot)
+    if not selection["ok"] or selection.get("changed") is False:
         item["message"] = selection.get("message") or "Mihomo не подтвердил переключение"
         append_resource_monitor_event(
             app_dir,
@@ -7393,13 +7544,7 @@ def run_resource_monitor_service(app_dir, settings, runtime, service, proxies, f
 
     previous_state = item.get("state")
     previous_slow_checks = int(item.get("consecutiveSlowChecks") or 0)
-    if force_switch:
-        quarantine[current] = now + settings["quarantineSeconds"]
-        item.update({"state": "error", "delay": None, "consecutiveSlowChecks": 0})
-        append_resource_monitor_event(
-            app_dir, service, "excluded", "Нода исключена пользователем",
-            node=current, quarantineUntil=quarantine[current],
-        )
+    snapshot = {"type": group["type"], "now": current, "all": list(options)} if force_switch else None
     result = (
         probe_resource_node(app_dir, service, current, settings["timeoutMs"], proxies)
         if not force_switch and (allowed is None or current in allowed)
@@ -7742,12 +7887,14 @@ def run_resource_monitor_service(app_dir, settings, runtime, service, proxies, f
         quarantine,
         previous_delay=result["delay"] if latency_switch else None,
         threshold=latency_threshold,
+        expected_snapshot=snapshot,
     )
     if not switched and latency_switch:
         item["consecutiveSlowChecks"] = 0
 
 
-def run_resource_monitor_cycle(app_dir, services=None, proxies=None, force_switch=False, expected_group=None):
+def run_resource_monitor_cycle(app_dir, services=None, proxies=None, force_switch=False, expected_group=None,
+                               expected_snapshot=None):
     with resource_monitor_lock:
         settings = load_resource_monitor_settings(app_dir)
         selected_services = services or [
@@ -7767,10 +7914,16 @@ def run_resource_monitor_cycle(app_dir, services=None, proxies=None, force_switc
         try:
             if proxies is None:
                 proxies = load_resource_monitor_proxies(app_dir)
+            if expected_snapshot is not None:
+                live = proxies.get(expected_group) or {}
+                if any(live.get(field) != value for field, value in expected_snapshot.items()):
+                    raise ValueError("Состояние группы изменилось. Повторите выбор")
             for service in selected_services:
                 if service in RESOURCE_MONITOR_SERVICES and resource_monitor_mode(settings["services"][service]) == "mihui":
                     run_resource_monitor_service(app_dir, settings, runtime, service, proxies, force_switch=force_switch)
         except Exception as error:
+            if expected_snapshot is not None:
+                raise
             for service in selected_services:
                 if service in RESOURCE_MONITOR_SERVICES:
                     mark_resource_monitor_drift(

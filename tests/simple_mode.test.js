@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.resolve(__dirname, '..', 'app.js'), 'utf8');
-const functions = source.slice(source.indexOf('function setInterfaceMode('), source.indexOf('function getMobileSectionTabsHeight('));
+const functions = source.slice(source.indexOf('function readInterfaceMode('), source.indexOf('function getMobileSectionTabsHeight('));
 
 function element(tag) {
   return {
@@ -27,7 +27,7 @@ function setup(api) {
   const buttons = ['simple', 'advanced'].map((mode) => ({ ...element('button'), dataset: { interfaceMode: mode } }));
   const els = { interfaceModeButtons: buttons, simpleModePanel: element('section'), simpleGroupsStatus: element('p'), simpleGroupsGrid: element('div') };
   const context = vm.createContext({
-    state, els, RESOURCE_MONITOR_DEFINITIONS: {}, stripNodeFlagEmoji: (value) => value,
+    state, els, RESOURCE_MONITOR_DEFINITIONS: {}, stripNodeFlagEmoji: (value) => value, getFlagEmojiCountryCode: () => "",
     document: { body: element('body'), activeElement: null, createElement: element, createElementNS: (_, tag) => element(tag) },
     window: { setInterval: () => 1, clearInterval() {} }, updateMobileSectionTabsVisibility() {},
     loadNodeInventory() { requests.push({ url: '/api/nodes' }); },
@@ -63,9 +63,9 @@ test('each live group exposes one identical replacement action and no engine or 
     const card = context.createSimpleGroupCard({ name: '<custom group>', type, now: 'SECRET NODE', all: ['a', 'b'] });
     assert.equal(card.children[0].children[1].textContent, '<custom group>');
     assert.equal(card.children.filter((child) => child.tag === 'button').length, 1);
-    assert.equal(card.children[1].children[1].textContent, 'Сменить сервер');
-    assert.equal(card.children[1].attributes['aria-label'], 'Сменить сервер в группе <custom group>');
-    assert.equal(card.children[2].hidden, true);
+    assert.equal(card.children[2].children[1].textContent, 'Сменить сервер');
+    assert.equal(card.children[2].attributes['aria-label'], 'Сменить сервер в группе <custom group>');
+    assert.equal(card.children[3].hidden, true);
     assert.doesNotMatch(JSON.stringify(card), /SECRET NODE|Smart|Selector/);
   }
 });
@@ -73,7 +73,7 @@ test('each live group exposes one identical replacement action and no engine or 
 test('replacement submits the exact group once and blocks duplicate clicks while pending', async () => {
   let finish;
   const { context, state, requests } = setup((url) => url === '/api/groups/replace'
-    ? new Promise((resolve) => { finish = resolve; }) : { groups: [] });
+    ? new Promise((resolve) => { finish = resolve; }) : { groups: [{ name: ' group with spaces ', type: 'Selector' }] });
   state.interfaceMode = 'simple';
   const action = context.replaceSimpleGroupServer(' group with spaces ');
   assert.equal(state.simpleGroups.replacing, ' group with spaces ');
@@ -91,7 +91,7 @@ test('replacement submits the exact group once and blocks duplicate clicks while
 test('accepted Smart feedback does not claim a confirmed new server', async () => {
   const { context, state } = setup(() => ({ ok: true, changed: false, requestAccepted: true }));
   await context.replaceSimpleGroupServer('SMART');
-  assert.equal(state.simpleGroups.feedback.SMART.message, 'Готово. Попробуйте открыть сервис снова.');
+  assert.match(state.simpleGroups.feedback.SMART.message, /^Запрос передан/);
 });
 
 test('lost POST response and uncertain API result show unknown outcome without prompting another replacement', async () => {
@@ -112,4 +112,69 @@ test('failed refresh discards stale cards; a confirmed rejection stays a clear f
   await context.loadSimpleGroups();
   assert.equal(state.simpleGroups.items.length, 0);
   assert.match(state.simpleGroups.error, /Не удалось получить группы/);
+});
+
+test('pin confirmation is explicit, GPT gets the AI icon and one node is not actionable', async () => {
+  const { context, state, requests } = setup(() => ({ ok: true, requestAccepted: true, pinCleared: true }));
+  const group = { name: 'GPT', type: 'Smart', all: ['a', 'b'], fixed: 'a' };
+  state.simpleGroups.items = [group];
+  assert.equal(context.getSimpleGroupIcon('GPT').icon, 'openai');
+  assert.equal(context.createSimpleGroupCard({ ...group, all: ['a'] }).children[2].disabled, true);
+  context.window.confirm = () => false;
+  await context.replaceSimpleGroupServer('GPT');
+  assert.equal(requests.length, 0);
+  context.window.confirm = () => true;
+  await context.replaceSimpleGroupServer('GPT');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { group: 'GPT', fixed: 'a' });
+  assert.match(state.simpleGroups.feedback.GPT.message, /Закрепление снято/);
+});
+
+test('successful selection offers retry and undo, then drops stale feedback when selection changes', async () => {
+  const group = { name: 'SERVICE', type: 'Selector', now: 'a', all: ['a', 'b'] };
+  const { context, state, els, requests } = setup((url) => {
+    if (url === '/api/groups') return { groups: [group] };
+    group.now = 'b';
+    return { ok: true, changed: true, now: 'b', undo: 'nonce', checked: false };
+  });
+  state.interfaceMode = 'simple';
+  await context.loadSimpleGroups();
+  await context.replaceSimpleGroupServer('SERVICE');
+  assert.deepEqual(JSON.parse(requests[1].options.body), { group: 'SERVICE', expected: 'a' });
+  const card = els.simpleGroupsGrid.children[0];
+  assert.match(card.children[2].children[1].textContent, /Не помогло/);
+  assert.equal(card.children[4].textContent, 'Вернуть предыдущий');
+  group.now = 'a';
+  await context.loadSimpleGroups();
+  assert.equal(state.simpleGroups.feedback.SERVICE, undefined);
+});
+
+test('mode persists locally and storage errors do not prevent switching', () => {
+  const { context } = setup(() => ({ groups: [] }));
+  let mode;
+  context.window.localStorage = { getItem: () => mode, setItem: (_, value) => { mode = value; } };
+  assert.equal(context.readInterfaceMode(), 'advanced');
+  context.setInterfaceMode('simple');
+  assert.equal(context.readInterfaceMode(), 'simple');
+  context.window.localStorage = { getItem() { throw Error(); }, setItem() { throw Error(); } };
+  assert.equal(context.readInterfaceMode(), 'advanced');
+  context.setInterfaceMode('advanced');
+});
+
+test('a poll started before a selection cannot replace the new result', async () => {
+  let resolve;
+  let polls = 0;
+  const group = { name: 'G', now: 'a', type: 'Selector', all: ['a', 'b'] };
+  const { context, state } = setup((url) => {
+    if (url.endsWith('replace')) return { ok: true, changed: true, now: 'b', undo: 'token' };
+    if (++polls === 1) return new Promise((done) => { resolve = done; });
+    return { groups: [{ ...group, now: 'b' }] };
+  });
+  state.interfaceMode = 'simple';
+  state.simpleGroups.items = [group];
+  const pending = context.loadSimpleGroups();
+  await context.replaceSimpleGroupServer('G');
+  resolve({ groups: [group] });
+  await pending;
+  assert.equal(state.simpleGroups.items[0].now, 'b');
+  assert.equal(state.simpleGroups.feedback.G.undo, 'token');
 });

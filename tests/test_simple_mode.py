@@ -75,12 +75,60 @@ class SimpleModeTests(unittest.TestCase):
         self.assertTrue(result["changed"])
         self.assertEqual(result["now"], "c")
         delay_paths = [path for path, _, _ in calls if "/delay?" in path]
-        self.assertEqual(len(delay_paths), 2)
+        self.assertEqual(len(delay_paths), 3)
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["delay"], 7)
         for path in delay_paths:
             self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["url"], ["https://service.example/check"])
         self.assertFalse(any(path.startswith("/group/") or method == "DELETE" for path, method, _ in calls))
         self.assertEqual([call for call in calls if call[1] == "PUT"], [("/proxies/SERVICE", "PUT", {"name": "c"})])
-        self.assertEqual(calls[-1], ("/proxies/SERVICE", "GET", None))
+        self.assertEqual(calls[-2], ("/proxies/SERVICE", "GET", None))
+        self.assertTrue(calls[-1][0].startswith("/proxies/c/delay?"))
+
+    def test_retry_rotates_then_undo_is_single_use_and_scoped(self):
+        proxies, calls = self.proxies(), []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                mihui_server, "mihomo_api_request", side_effect=self.selector_api(proxies, {"a": 1, "b": 2, "c": 3}, calls)):
+            def replace(**kw):
+                return mihui_server.replace_runtime_group(Path(d), "SERVICE", **kw)
+            first = replace()
+            self.assertEqual(first["now"], "b")
+            second = replace()
+            self.assertEqual(second["now"], "c")
+            self.assertFalse(replace(undo=first["undo"])["ok"])
+            self.assertFalse(replace(expected="b")["ok"])
+            self.assertEqual(replace(undo=second["undo"])["now"], "b")
+            self.assertFalse(replace(undo=second["undo"])["ok"])
+            self.assertEqual([data["name"] for _, method, data in calls if method == "PUT"], ["b", "c", "b"])
+
+    def test_no_indirect_direct_or_undo_after_external_switch(self):
+        proxies, calls = self.proxies(), []
+        proxies["b"] = {"type": "Selector", "now": "DIRECT", "all": ["DIRECT"]}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                mihui_server, "mihomo_api_request", side_effect=self.selector_api(proxies, {"b": 1, "c": 30}, calls)):
+            result = mihui_server.replace_runtime_group(Path(d), "SERVICE")
+            self.assertEqual(result["now"], "c")
+            self.assertFalse(any("/b/delay?" in path for path, _, _ in calls))
+            proxies["SERVICE"]["now"] = "b"
+            self.assertFalse(mihui_server.replace_runtime_group(Path(d), "SERVICE", undo=result["undo"])["ok"])
+            self.assertEqual(proxies["SERVICE"]["now"], "b")
+
+    def test_failed_post_check_does_not_lose_confirmed_switch(self):
+        proxies, calls = self.proxies(), []
+        delays = {"b": 10, "c": 20}
+        handler = self.selector_api(proxies, delays, calls)
+
+        def request(app_dir, path, **kwargs):
+            if kwargs.get("method") == "PUT":
+                delays["b"] = TimeoutError()
+            return handler(app_dir, path, **kwargs)
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(mihui_server, "mihomo_api_request", side_effect=request):
+            result = mihui_server.replace_runtime_group(Path(d), "SERVICE")
+        self.assertTrue(result["changed"])
+        self.assertFalse(result["checked"])
+        self.assertIn("undo", result)
+        self.assertIn("chatgpt.com", mihui_server.selector_endpoints("GPT", {}, None)[0]["url"])
 
     def test_generic_selector_no_working_alternative_does_not_select(self):
         proxies, calls = self.proxies(), []
@@ -135,7 +183,8 @@ class SimpleModeTests(unittest.TestCase):
                     mock.patch.object(mihui_server, "run_resource_monitor_cycle", wraps=mihui_server.run_resource_monitor_cycle) as cycle:
                 result = mihui_server.replace_runtime_group(folder, "SERVICE")
             runtime = mihui_server.load_resource_monitor_runtime(folder)
-        cycle.assert_called_once_with(folder, ["telegram"], force_switch=True, expected_group="SERVICE")
+        cycle.assert_called_once_with(folder, ["telegram"], force_switch=True, expected_group="SERVICE",
+                                      expected_snapshot={"type": "Selector", "now": "a", "all": ["a", "b", "c", "DIRECT"]})
         self.assertTrue(result["ok"])
         self.assertEqual(result["now"], "b")
         item = runtime["services"]["telegram"]
@@ -144,6 +193,52 @@ class SimpleModeTests(unittest.TestCase):
         self.assertEqual(item["lastSwitch"]["to"], "b")
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(next(path for path, _, _ in calls if "/delay?" in path)).query)
         self.assertEqual(query["url"], ["https://telegram.org/"])
+
+    def test_managed_undo_or_concurrent_manual_choice(self):
+        for drift in (None, "b", "c"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                proxies, calls = self.proxies(), []
+                settings = mihui_server.default_resource_monitor_settings()
+                settings["enabled"] = True
+                settings["services"]["telegram"].update(mode="mihui", group="SERVICE")
+                mihui_server.save_resource_monitor_settings(folder, settings)
+                handler = self.selector_api(proxies, {"a": 15, "b": 20, "c": 25}, calls)
+
+                def request(app_dir, path, **kwargs):
+                    if drift and "/b/delay?" in path:
+                        proxies["SERVICE"]["now"] = drift
+                    return handler(app_dir, path, **kwargs)
+
+                with mock.patch.object(mihui_server, "mihomo_api_request", side_effect=request), \
+                        mock.patch.object(mihui_server, "load_resource_monitor_proxies", return_value=proxies), \
+                        mock.patch.object(mihui_server, "start_resource_monitor_reserve_refresh"):
+                    result = mihui_server.replace_runtime_group(folder, "SERVICE")
+                    if drift:
+                        self.assertFalse(result["ok"])
+                        self.assertFalse(any(method == "PUT" for _, method, _ in calls))
+                    else:
+                        self.assertTrue(result["ok"])
+                        restored = mihui_server.replace_runtime_group(folder, "SERVICE", undo=result["undo"])
+                        self.assertEqual(restored["now"], "a")
+                        self.assertTrue(restored["checked"])
+                item = mihui_server.load_resource_monitor_runtime(folder)["services"]["telegram"]
+                self.assertNotIn("a", item["quarantine"])
+                self.assertEqual(proxies["SERVICE"]["now"], drift or "a")
+
+    def test_undo_expires_and_rejected_nodes_are_last_resort(self):
+        proxies, calls = self.proxies(), []
+        delays = {"a": 1, "b": 2, "c": 3}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                mihui_server, "mihomo_api_request", side_effect=self.selector_api(proxies, delays, calls)):
+            result = mihui_server.replace_runtime_group(Path(d), "SERVICE")
+            delays["c"] = TimeoutError()
+            retry = mihui_server.replace_runtime_group(Path(d), "SERVICE")
+            self.assertEqual(retry["now"], "a")
+            self.assertEqual(result["now"], "b")
+            with mock.patch.object(mihui_server.time, "monotonic", return_value=mihui_server.time.monotonic() + 601):
+                self.assertFalse(mihui_server.replace_runtime_group(Path(d), "SERVICE", undo=retry["undo"])["ok"])
+            self.assertEqual(proxies["SERVICE"]["now"], "a")
 
     def test_managed_remap_while_waiting_for_lock_never_switches_the_new_group(self):
         settings = mihui_server.default_resource_monitor_settings()
@@ -207,6 +302,7 @@ class SimpleModeTests(unittest.TestCase):
         self.assertFalse(result["changed"])
         self.assertTrue(result["requestAccepted"])
         self.assertEqual(result["routeCount"], 2)
+        self.assertEqual(calls.count(("/connections", "GET")), 4)
         self.assertEqual([call for call in calls if call[1] == "DELETE"],
                          [("/connections/smart/first%20%2F%20%F0%9F%87%B3%F0%9F%87%B4", "DELETE"),
                           ("/connections/smart/other-site", "DELETE")])
@@ -217,10 +313,31 @@ class SimpleModeTests(unittest.TestCase):
         proxies["SERVICE"]["fixed"] = "a"
         with mock.patch.object(mihui_server, "mihomo_api_request",
                                side_effect=self.smart_api(proxies, [self.connection("one")], calls)):
-            result = mihui_server.replace_runtime_group(Path("."), "SERVICE")
+            for fixed in (None, "c"):
+                self.assertFalse(mihui_server.replace_runtime_group(Path("."), "SERVICE", fixed=fixed)["ok"])
+            self.assertFalse(any(method == "DELETE" for _, method in calls))
+            result = mihui_server.replace_runtime_group(Path("."), "SERVICE", fixed="a")
         self.assertTrue(result["ok"])
+        self.assertTrue(result["pinCleared"])
         self.assertEqual([call for call in calls if call[1] == "DELETE"],
                          [("/proxies/SERVICE", "DELETE"), ("/connections/smart/one", "DELETE")])
+
+    def test_smart_pin_loss_is_reported_if_connections_vanish(self):
+        proxies, calls = self.proxies("Smart"), []
+        proxies["SERVICE"]["fixed"] = "a"
+        connections = [self.connection("one")]
+        handler = self.smart_api(proxies, connections, calls)
+
+        def request(app_dir, path, **kwargs):
+            if kwargs.get("method") == "DELETE":
+                connections.clear()
+            return handler(app_dir, path, **kwargs)
+
+        with mock.patch.object(mihui_server, "mihomo_api_request", side_effect=request):
+            result = mihui_server.replace_runtime_group(Path("."), "SERVICE", fixed="a")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["pinCleared"])
+        self.assertIn("Закрепление снято", result["message"])
 
     def test_smart_missing_routes_or_capability_never_mutates(self):
         for fixed, connections in ((None, [self.connection("one")]), ("a", []), ("", [self.connection("one", block="")])):

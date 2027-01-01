@@ -11337,30 +11337,30 @@ button.review-check-card:focus-visible {
 }
 
 .simple-mode-panel {
-  padding-top: 32px;
+  padding-top: 24px;
 }
 
 .simple-mode-panel h1 {
   margin: 0;
-  font-size: 48px;
+  font-size: 36px;
   line-height: 1.2;
 }
 
 .simple-mode-description {
   margin: 8px 0 24px;
   color: var(--muted);
-  font-size: 24px;
+  font-size: 16px;
 }
 
 .simple-groups-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 18px;
 }
 
 .simple-group-card {
   min-width: 0;
-  padding: 36px;
+  padding: 22px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--panel);
@@ -11369,24 +11369,24 @@ button.review-check-card:focus-visible {
 .simple-group-head {
   display: flex;
   align-items: center;
-  gap: 40px;
+  gap: 16px;
   min-width: 0;
 }
 
 .simple-group-head h2 {
   min-width: 0;
   margin: 0;
-  font-size: 36px;
+  font-size: 23px;
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
 
 .simple-group-icon {
   display: grid;
-  flex: 0 0 84px;
+  flex: 0 0 52px;
   place-items: center;
-  width: 84px;
-  height: 84px;
+  width: 52px;
+  height: 52px;
   border-radius: 10px;
   background: #eaf5f5;
   color: var(--accent);
@@ -11394,8 +11394,8 @@ button.review-check-card:focus-visible {
 
 .simple-group-icon svg,
 .simple-group-replace svg {
-  width: 72px;
-  height: 72px;
+  width: 34px;
+  height: 34px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.7;
@@ -11410,19 +11410,21 @@ button.review-check-card:focus-visible {
 
 .simple-group-replace {
   justify-content: center;
-  gap: 14px;
+  gap: 10px;
   width: 100%;
-  min-height: 76px;
-  margin-top: 32px;
+  min-height: 48px;
+  height: auto;
+  white-space: normal;
+  margin-top: 16px;
   box-shadow: none;
-  font-size: 24px;
+  font-size: 16px;
   font-weight: 600;
 }
 
 .simple-group-replace svg {
-  flex: 0 0 30px;
-  width: 30px;
-  height: 30px;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
 }
 
 .is-simple-mode .interface-mode-switch button {
@@ -11443,14 +11445,22 @@ button.review-check-card:focus-visible {
   color: var(--danger);
 }
 
+.simple-group-details {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.simple-group-undo {
+  min-height: 44px;
+  margin-top: 12px;
+  width: 100%;
+}
+
 @media (min-width: 561px) and (max-width: 980px) {
   .is-simple-mode .app-main { padding-inline: 24px; }
-  .simple-group-card { padding: 24px; }
-  .simple-group-head { gap: 18px; }
-  .simple-group-head h2 { font-size: 24px; }
-  .simple-group-icon { flex-basis: 56px; width: 56px; height: 56px; }
-  .simple-group-icon svg { width: 36px; height: 36px; }
-  .simple-group-replace { min-height: 52px; margin-top: 24px; font-size: 16px; }
 }
 
 @media (max-width: 560px) {
@@ -11496,10 +11506,4 @@ button.review-check-card:focus-visible {
   .simple-mode-panel h1 { font-size: 30px; }
   .simple-mode-description { margin-bottom: 24px; font-size: 15px; }
   .simple-groups-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .simple-group-card { padding: 24px; }
-  .simple-group-head { gap: 18px; }
-  .simple-group-head h2 { font-size: 24px; }
-  .simple-group-icon { flex-basis: 56px; width: 56px; height: 56px; }
-  .simple-group-icon svg { width: 36px; height: 36px; }
-  .simple-group-replace { min-height: 52px; margin-top: 24px; font-size: 16px; }
 }

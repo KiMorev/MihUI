@@ -1225,7 +1225,7 @@ document.querySelector('#smartCoreReturnDialog').addEventListener('close', (even
 });
 els.installMihomoVersionButton.addEventListener('click', installSelectedMihomoVersion);
 renderInterfaceSettings();
-setInterfaceMode('advanced');
+setInterfaceMode(readInterfaceMode());
 renderServiceHealth();
 renderComponentManager();
 renderXkeenNetworkFiles();
@@ -1256,10 +1256,21 @@ function setProviderUrlMasking(enabled) {
   render();
 }
 
+function readInterfaceMode() {
+  try {
+    return window.localStorage?.getItem('mihui.interfaceMode') === 'simple' ? 'simple' : 'advanced';
+  } catch {
+    return 'advanced';
+  }
+}
+
 function setInterfaceMode(mode) {
   if (!['simple', 'advanced'].includes(mode)) return;
   const returningToAdvanced = mode === 'advanced' && state.interfaceMode === 'simple';
   state.interfaceMode = mode;
+  try {
+    window.localStorage?.setItem('mihui.interfaceMode', mode);
+  } catch { /* При запрете хранилища режим действует до перезагрузки. */ }
   const simple = mode === 'simple';
   document.body.classList.toggle('is-simple-mode', simple);
   els.simpleModePanel.hidden = !simple;
@@ -1281,21 +1292,32 @@ async function loadSimpleGroups() {
   const view = state.simpleGroups;
   if (state.interfaceMode !== 'simple' || view.loading || view.replacing) return;
   view.loading = true;
+  const revision = view.revision;
   renderSimpleGroups();
   try {
     const data = await apiJson('/api/groups');
+    if (revision !== view.revision) return;
     view.items = Array.isArray(data.groups)
       ? data.groups.filter((group) => group?.name && group.name !== 'GLOBAL' && ['smart', 'select', 'selector'].includes(String(group.type).toLowerCase()))
         .sort((left, right) => Number(/^DNS(?:$|-)/i.test(left.name)) - Number(/^DNS(?:$|-)/i.test(right.name)))
       : [];
+    for (const [name, result] of Object.entries(view.feedback)) {
+      const group = view.items.find((item) => item.name === name);
+      if (!group || Date.now() >= result.expires || (result.type && result.type !== group.type)
+          || (result.now && result.now !== group.now) || (result.fixed !== undefined && result.fixed !== group.fixed)) {
+        delete view.feedback[name];
+      }
+    }
     view.error = '';
     return true;
   } catch {
+    if (revision !== view.revision) return;
     view.items = [];
     view.error = 'Не удалось получить группы. Проверьте подключение к роутеру.';
     return false;
   } finally {
     view.loading = false;
+    if (revision !== view.revision && !view.replacing) return loadSimpleGroups();
     renderSimpleGroups();
   }
 }
@@ -1304,14 +1326,16 @@ function renderSimpleGroups() {
   const view = state.simpleGroups;
   const active = document.activeElement;
   const focusedGroup = els.simpleGroupsGrid.contains(active) ? active.dataset.groupReplace : '';
+  const focusedUndo = active?.dataset?.undo;
   els.simpleGroupsGrid.replaceChildren(...view.items.map(createSimpleGroupCard));
   const message = view.error || (view.loading && !view.items.length ? 'Загрузка групп…' : !view.items.length ? 'Существующих групп пока нет.' : '');
   els.simpleGroupsStatus.textContent = message;
   els.simpleGroupsStatus.hidden = !message;
   els.simpleGroupsStatus.classList.toggle('is-error', Boolean(view.error));
-  els.simpleGroupsGrid.setAttribute('aria-busy', String(view.loading));
+  els.simpleGroupsGrid.setAttribute('aria-busy', String(view.loading || Boolean(view.replacing)));
   if (focusedGroup && state.interfaceMode === 'simple') {
-    [...els.simpleGroupsGrid.querySelectorAll('[data-group-replace]')].find((button) => button.dataset.groupReplace === focusedGroup)?.focus({ preventScroll: true });
+    const buttons = [...els.simpleGroupsGrid.querySelectorAll('[data-group-replace]')].filter((button) => button.dataset.groupReplace === focusedGroup);
+    (buttons.find((button) => button.dataset.undo === focusedUndo) || buttons[0])?.focus({ preventScroll: true });
   }
 }
 
@@ -1320,8 +1344,27 @@ function getSimpleGroupIcon(name) {
   const service = Object.keys(RESOURCE_MONITOR_DEFINITIONS).find((item) => {
     const definition = RESOURCE_MONITOR_DEFINITIONS[item];
     return [item, definition.group.toLowerCase(), definition.title.toLowerCase()].includes(key);
-  }) || ({ x: 'twitter', chatgpt: 'ai', openai: 'ai' })[key];
+  }) || ({ x: 'twitter', gpt: 'ai', chatgpt: 'ai', openai: 'ai' })[key];
   return { service: service || 'group', icon: service === 'ai' ? 'openai' : RESOURCE_MONITOR_DEFINITIONS[service]?.icon || 'groups' };
+}
+
+function simpleGroupDetails(group) {
+  const smart = String(group.type).toLowerCase() === 'smart';
+  if (smart && typeof group.fixed !== 'string') return 'Ядро не поддерживает смену в этой группе';
+  if (group.canReplace === false || group.all?.length < 2) return 'Нет другого сервера для замены';
+  if (smart && !group.fixed) return 'Автоматический выбор для каждого подключения';
+  const parts = [];
+  if (smart) parts.push('Сервер закреплён');
+  const code = getFlagEmojiCountryCode(group.fixed || group.now || '');
+  if (code) {
+    try { parts.push(new Intl.DisplayNames(['ru'], { type: 'region' }).of(code)); }
+    catch { parts.push(code); }
+  }
+  const node = group.selected;
+  if (node?.alive === false) parts.push('Последняя проверка узла не пройдена');
+  else if (node?.delay > 0 && node.delay < 65535) parts.push(`Последний замер · ${node.delay} мс`);
+  else if (node?.alive === true) parts.push('Узел отвечает');
+  return parts.join(' · ') || 'Нет данных о задержке';
 }
 
 function createSimpleGroupCard(group) {
@@ -1349,45 +1392,89 @@ function createSimpleGroupCard(group) {
   button.className = 'button primary simple-group-replace';
   button.type = 'button';
   button.dataset.groupReplace = group.name;
-  button.setAttribute('aria-label', `Сменить сервер в группе ${group.name}`);
-  button.disabled = Boolean(view.replacing || view.error);
+  const result = view.feedback[group.name];
+  const pending = view.replacing === group.name;
+  const retry = result?.retry && !pending;
+  const action = retry ? 'Не помогло · Сменить ещё раз' : 'Сменить сервер';
+  button.setAttribute('aria-label', `${action} в группе ${group.name}`);
+  button.disabled = Boolean(view.replacing || view.error || group.canReplace === false || group.all?.length < 2
+    || (String(group.type).toLowerCase() === 'smart' && typeof group.fixed !== 'string'));
   appendIcon(button, 'refresh');
   const label = document.createElement('span');
-  label.textContent = view.replacing === group.name ? 'Подбираем…' : 'Сменить сервер';
+  label.textContent = pending ? (view.undoing ? 'Возвращаем…' : 'Подбираем…') : action;
   button.append(label);
   button.addEventListener('click', () => replaceSimpleGroupServer(group.name));
   feedback.className = 'simple-group-feedback';
   feedback.setAttribute('role', 'status');
-  const result = view.feedback[group.name];
   feedback.textContent = result?.message || '';
   feedback.hidden = !result?.message;
   feedback.classList.toggle('is-error', Boolean(result?.error));
+  const details = document.createElement('p');
+  details.className = 'simple-group-details';
+  details.textContent = simpleGroupDetails(group);
   head.append(icon, title);
-  card.append(head, button, feedback);
+  card.append(head, details, button, feedback);
+  if (result?.undo && result.expires > Date.now()) {
+    const undo = document.createElement('button');
+    undo.className = 'button compact simple-group-undo';
+    undo.type = 'button';
+    undo.dataset.groupReplace = group.name;
+    undo.dataset.undo = 'true';
+    undo.disabled = Boolean(view.replacing);
+    undo.textContent = 'Вернуть предыдущий';
+    undo.setAttribute('aria-label', `Вернуть предыдущий сервер в группе ${group.name}`);
+    undo.addEventListener('click', () => replaceSimpleGroupServer(group.name, result.undo));
+    card.append(undo);
+  }
   return card;
 }
 
-async function replaceSimpleGroupServer(groupName) {
+async function replaceSimpleGroupServer(groupName, undo) {
   const view = state.simpleGroups;
   if (!groupName || view.replacing || view.error) return;
+  const group = view.items.find((item) => item.name === groupName);
+  const smart = String(group?.type).toLowerCase() === 'smart';
+  if (smart && group.fixed && !window.confirm(`В группе «${groupName}» сервер закреплён. Снять закрепление и включить автоматический выбор? Это действие нельзя отменить в простом режиме.`)) return;
   const restoreFocus = document.activeElement?.dataset.groupReplace === groupName;
+  const body = { group: groupName, undo };
+  if (smart) body.fixed = group.fixed;
+  else if (group) body.expected = group.now;
+  view.revision = (view.revision || 0) + 1;
   view.replacing = groupName;
+  view.undoing = Boolean(undo);
+  const previous = view.feedback[groupName];
   delete view.feedback[groupName];
   renderSimpleGroups();
+  const result = { type: group?.type, expires: Date.now() + 600000 };
   try {
     const data = await apiJson('/api/groups/replace', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Mihui-Action': 'group-replace' },
-      body: JSON.stringify({ group: groupName }),
+      body: JSON.stringify(body),
     });
-    view.feedback[groupName] = { message: data.message || (data.changed ? 'Сервер сменён.' : 'Готово. Попробуйте открыть сервис снова.') };
+    result.message = data.requestAccepted
+      ? `${data.pinCleared ? 'Закрепление снято. ' : ''}Запрос передан. Откройте сервис снова, чтобы ядро подобрало маршрут.`
+      : data.message || (data.changed ? 'Сервер сменён.' : 'Изменение не подтверждено.');
+    result.now = data.now;
+    result.fixed = smart ? '' : undefined;
+    result.retry = Boolean(data.changed || data.requestAccepted);
+    result.error = data.checked === false;
+    result.undo = data.undo;
   } catch (error) {
-    view.feedback[groupName] = {
-      message: error?.data?.uncertain || !error?.status ? 'Результат смены неизвестен. Проверьте работу сервиса.' : error?.data?.message || 'Не удалось сменить сервер. Попробуйте снова.',
-      error: true,
-    };
+    const uncertain = error?.data?.uncertain || !error?.status;
+    const pin = error?.data?.pinCleared ? 'Закрепление снято. ' : '';
+    result.message = uncertain ? pin + 'Результат смены неизвестен. Проверьте работу сервиса.'
+      : error?.data?.message || 'Не удалось сменить сервер. Попробуйте снова.';
+    result.error = true;
+    if (!undo && !uncertain && previous?.undo && previous.now === group?.now) {
+      result.undo = previous.undo;
+      result.now = previous.now;
+      result.expires = previous.expires;
+    }
   } finally {
+    view.feedback[groupName] = result;
     view.replacing = '';
+    view.undoing = false;
     renderSimpleGroups();
     await loadSimpleGroups();
     if (restoreFocus && state.interfaceMode === 'simple' && document.activeElement === document.body) {

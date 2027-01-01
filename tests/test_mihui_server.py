@@ -2983,12 +2983,15 @@ class ProviderAdapterTests(unittest.TestCase):
                     )
                 item = runtime["services"]["youtube"]
                 self.assertEqual(item["currentNode"], expected)
-                self.assertGreater(item["quarantine"]["node-a"], time.time())
+                if available:
+                    self.assertGreater(item["quarantine"]["node-a"], time.time())
+                else:
+                    self.assertNotIn("node-a", item["quarantine"])
                 self.assertEqual(probe.call_args_list[0].args[2], "node-b")
                 self.assertNotIn("node-a", [call.args[2] for call in probe.call_args_list])
                 self.assertEqual(runtime["services"]["telegram"], other_service)
                 if available:
-                    select.assert_called_once_with(app_dir, "YOUTUBE", "node-b")
+                    select.assert_called_once_with(app_dir, "YOUTUBE", "node-b", expected_snapshot=proxies["YOUTUBE"])
                 else:
                     select.assert_not_called()
                     self.assertEqual(item["message"], "Подходящая нода не найдена")
